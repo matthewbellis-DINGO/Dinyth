@@ -1,0 +1,57 @@
+#pragma once
+
+#include <juce_audio_basics/juce_audio_basics.h>
+#include "EngineParams.h"
+#include "DspHelpers.h"
+
+namespace dsp
+{
+    // The arpeggiator: turns the keys you hold into a pattern of single notes, in time with the
+    // song. It sits in front of the synth and rewrites the incoming MIDI. When it's off, the
+    // MIDI passes straight through.
+    class Arpeggiator
+    {
+    public:
+        void prepare (double sampleRate);
+        void reset();
+
+        void process (juce::MidiBuffer& midi, int numSamples, const EngineParams& params, const TempoInfo& tempo);
+
+        // For the screen: the note the arp is playing now (-1 for none)
+        int playingNote() const { return currentNote.load(); }
+
+    private:
+        struct Held
+        {
+            int note;
+            float velocity;
+        };
+
+        void handleNoteOn (int note, float velocity, int sample, bool hold, bool playing, double beat, double stepBeats);
+        void handleNoteOff (int note, int sample, bool hold);
+        void advanceTo (int target, double startBeat, double beatsPerSample, const EngineParams& params);
+        void playStep (int sample, double stepBeat, const EngineParams& params, double stepBeats);
+        double stepTime (long index, double stepBeats, float swing) const;
+        std::vector<int> buildPattern (const EngineParams& params) const;
+
+        double sampleRate = 48000.0;
+        std::vector<Held> physical; // keys down now, in the order pressed
+        std::vector<Held> playing;  // what the arp plays: the keys down, or the held chord
+        juce::MidiBuffer output;
+
+        bool wasOn = false;
+        bool wasHostPlaying = false;
+        bool running = false;
+        int noteOn = -1;
+        double noteOffBeat = 0.0;
+        long stepIndex = 0;         // which grid step comes next (odd steps get the swing)
+        long patternIndex = 0;      // where in the pattern we are
+        double origin = 0.0;        // where the grid starts (0 when following the song)
+        double nextStepBeat = 0.0;
+        double lastStepBeats = 0.25;
+        double internalBeat = 0.0;  // our own clock, for when the song isn't playing
+        int lastRandom = -1;
+        Random random { 0xa5a5f00du };
+        std::atomic<int> currentNote { -1 };
+    };
+}

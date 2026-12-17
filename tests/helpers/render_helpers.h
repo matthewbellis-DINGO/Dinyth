@@ -1,0 +1,116 @@
+#pragma once
+#include <PluginProcessor.h>
+#include <functional>
+
+// Helpers that play notes into Dinyth and collect what comes out, block by block like a DAW.
+namespace render
+{
+    inline constexpr double sampleRate = 48000.0;
+    inline constexpr int blockSize = 512;
+
+    struct Note
+    {
+        double start, length; // seconds
+        int note;
+        float velocity = 0.8f;
+    };
+
+    struct Result
+    {
+        juce::AudioBuffer<float> audio;
+        float peak = 0.0f;
+        float rms = 0.0f;
+        bool finite = true;
+        double dc = 0.0;
+    };
+
+    // Plays `notes` for `seconds`. `perBlock` (optional) runs before each block.
+    inline Result play (PluginProcessor& plugin, const std::vector<Note>& notes, double seconds,
+                        const std::function<void (int block)>& perBlock = {})
+    {
+        plugin.setPlayConfigDetails (0, 2, sampleRate, blockSize);
+        plugin.prepareToPlay (sampleRate, blockSize);
+
+        const auto total = (int) (seconds * sampleRate);
+        Result result;
+        result.audio.setSize (2, total);
+        result.audio.clear();
+
+        juce::AudioBuffer<float> block (2, blockSize);
+        double sumSquares = 0.0, sum = 0.0;
+        int blockIndex = 0;
+
+        for (int start = 0; start < total; start += blockSize, ++blockIndex)
+        {
+            const auto length = std::min (blockSize, total - start);
+            if (perBlock)
+                perBlock (blockIndex);
+
+            juce::MidiBuffer midi;
+            for (auto& n : notes)
+            {
+                const auto on = (int) (n.start * sampleRate);
+                const auto off = (int) ((n.start + n.length) * sampleRate);
+                if (on >= start && on < start + length)
+                    midi.addEvent (juce::MidiMessage::noteOn (1, n.note, n.velocity), on - start);
+                if (off >= start && off < start + length)
+                    midi.addEvent (juce::MidiMessage::noteOff (1, n.note), off - start);
+            }
+
+            block.setSize (2, length, false, false, true);
+            block.clear();
+            plugin.processBlock (block, midi);
+
+            for (int ch = 0; ch < 2; ++ch)
+            {
+                result.audio.copyFrom (ch, start, block, ch, 0, length);
+                const auto* data = block.getReadPointer (ch);
+                for (int i = 0; i < length; ++i)
+                {
+                    const auto v = data[i];
+                    if (! std::isfinite (v))
+                        result.finite = false;
+                    result.peak = std::max (result.peak, std::abs (v));
+                    sumSquares += (double) v * v;
+                    sum += v;
+                }
+            }
+        }
+
+        const auto count = (double) total * 2.0;
+        result.rms = (float) std::sqrt (sumSquares / count);
+        result.dc = sum / count;
+        return result;
+    }
+
+    // A short phrase that shows off a sound: a chord, a little tune and a low note
+    inline std::vector<Note> phrase()
+    {
+        return {
+            { 0.0, 1.4, 48 }, { 0.0, 1.4, 52 }, { 0.0, 1.4, 55 }, { 0.0, 1.4, 59 },
+            { 1.6, 0.22, 60 }, { 1.85, 0.22, 63 }, { 2.1, 0.22, 67 }, { 2.35, 0.5, 70, 1.0f },
+            { 3.0, 0.9, 36, 0.9f },
+        };
+    }
+
+    inline void writeWav (const juce::AudioBuffer<float>& audio, const juce::File& file)
+    {
+        file.deleteFile();
+        juce::WavAudioFormat wav;
+        std::unique_ptr<juce::OutputStream> stream (file.createOutputStream().release());
+        if (stream == nullptr)
+            return;
+        auto writer = wav.createWriterFor (stream, juce::AudioFormatWriterOptions()
+                                                       .withSampleRate (sampleRate)
+                                                       .withNumChannels (2)
+                                                       .withBitsPerSample (24));
+        if (writer != nullptr)
+            writer->writeFromAudioSampleBuffer (audio, 0, audio.getNumSamples());
+    }
+
+    inline void setParam (PluginProcessor& plugin, const juce::String& id, float realValue)
+    {
+        if (auto* p = plugin.apvts.getParameter (id))
+            p->setValueNotifyingHost (p->convertTo0to1 (realValue));
+    }
+}

@@ -1,0 +1,258 @@
+#include "PresetManager.h"
+#include "Params.h"
+
+PresetManager::PresetManager (juce::AudioProcessorValueTreeState& state) : apvts (state)
+{
+}
+
+juce::File PresetManager::userFolder()
+{
+    return juce::File::getSpecialLocation (juce::File::userDocumentsDirectory).getChildFile ("Dinyth").getChildFile ("Presets");
+}
+
+std::vector<PresetManager::Entry> PresetManager::allPresets() const
+{
+    std::vector<Entry> list;
+    const auto& factory = factoryPresets();
+    for (int i = 0; i < (int) factory.size(); ++i)
+        list.push_back ({ factory[(size_t) i].name, factory[(size_t) i].category, i, {} });
+
+    auto files = userFolder().findChildFiles (juce::File::findFiles, false, juce::String ("*") + fileExtension);
+    files.sort();
+    for (auto& f : files)
+        list.push_back ({ f.getFileNameWithoutExtension(), userCategory, -1, f });
+    return list;
+}
+
+juce::StringArray PresetManager::categories() const
+{
+    juce::StringArray list;
+    for (auto& e : allPresets())
+        list.addIfNotAlreadyThere (e.category);
+    return list;
+}
+
+void PresetManager::setValue (const juce::String& id, float realValue)
+{
+    if (auto* param = apvts.getParameter (id))
+        param->setValueNotifyingHost (param->convertTo0to1 (realValue));
+}
+
+void PresetManager::resetToDefaults()
+{
+    for (auto* param : apvts.processor.getParameters())
+        if (auto* p = dynamic_cast<juce::RangedAudioParameter*> (param))
+            p->setValueNotifyingHost (p->getDefaultValue());
+}
+
+void PresetManager::loadInit()
+{
+    resetToDefaults();
+    currentName = "Init";
+}
+
+void PresetManager::loadFactory (int index)
+{
+    const auto& factory = factoryPresets();
+    if (index < 0 || index >= (int) factory.size())
+        return;
+
+    resetToDefaults();
+    for (auto& [id, value] : factory[(size_t) index].values)
+        setValue (id, value);
+    currentName = factory[(size_t) index].name;
+}
+
+bool PresetManager::loadUserFile (const juce::File& file)
+{
+    auto xml = juce::XmlDocument::parse (file);
+    if (xml == nullptr || ! xml->hasTagName ("DinythPreset"))
+        return false;
+
+    resetToDefaults();
+    for (auto* child : xml->getChildWithTagNameIterator ("Param"))
+    {
+        const auto id = child->getStringAttribute ("id");
+        if (auto* param = apvts.getParameter (id))
+            param->setValueNotifyingHost (param->convertTo0to1 ((float) child->getDoubleAttribute ("value")));
+    }
+    currentName = file.getFileNameWithoutExtension();
+    return true;
+}
+
+bool PresetManager::saveUser (const juce::String& rawName)
+{
+    const auto name = juce::File::createLegalFileName (rawName.trim());
+    if (name.isEmpty())
+        return false;
+
+    juce::XmlElement xml ("DinythPreset");
+    xml.setAttribute ("version", 1);
+    for (auto* param : apvts.processor.getParameters())
+        if (auto* p = dynamic_cast<juce::RangedAudioParameter*> (param))
+        {
+            auto* child = xml.createNewChildElement ("Param");
+            child->setAttribute ("id", p->getParameterID());
+            child->setAttribute ("value", (double) p->convertFrom0to1 (p->getValue()));
+        }
+
+    const auto folder = userFolder();
+    if (! folder.createDirectory())
+        return false;
+    if (! xml.writeTo (folder.getChildFile (name + fileExtension)))
+        return false;
+    currentName = name;
+    return true;
+}
+
+void PresetManager::loadEntry (const Entry& e)
+{
+    if (e.factoryIndex >= 0)
+        loadFactory (e.factoryIndex);
+    else
+        loadUserFile (e.file);
+}
+
+void PresetManager::step (int direction)
+{
+    const auto list = allPresets();
+    if (list.empty())
+        return;
+
+    int index = -1;
+    for (int i = 0; i < (int) list.size(); ++i)
+        if (list[(size_t) i].name == currentName)
+            index = i;
+
+    const auto count = (int) list.size();
+    index = index < 0 ? (direction > 0 ? 0 : count - 1) : (index + direction + count) % count;
+    loadEntry (list[(size_t) index]);
+}
+
+void PresetManager::next() { step (1); }
+void PresetManager::previous() { step (-1); }
+
+void PresetManager::randomise()
+{
+    using namespace Params::ID;
+    auto r = [this] (float lo, float hi) { return lo + (hi - lo) * random.nextFloat(); };
+    auto chance = [this] (float p) { return random.nextFloat() < p; };
+
+    resetToDefaults();
+
+    // First pick what kind of sound it is, then shape the details to suit it
+    enum Kind { pad, pluck, bass, lead, keys };
+    const auto kind = (Kind) random.nextInt (5);
+
+    // The tone
+    // Always at least one of the two main waves, so it's never silent
+    const auto useSaw = chance (0.8f);
+    setValue (sawLevel, useSaw ? r (0.5f, 1.0f) : 0.0f);
+    setValue (pulseLevel, (! useSaw || chance (0.4f)) ? r (0.4f, 1.0f) : 0.0f);
+    setValue (pulseWidth, r (0.0f, 0.6f));
+    setValue (pwmDepth, chance (0.4f) ? r (0.1f, 0.6f) : 0.0f);
+    setValue (subLevel, chance (0.6f) ? r (0.2f, 0.8f) : 0.0f);
+    setValue (noiseLevel, chance (0.2f) ? r (0.02f, 0.15f) : 0.0f);
+    setValue (vintage, r (0.1f, 0.6f));
+    setValue (filterMode, chance (0.75f) ? 0.0f : (float) random.nextInt (2) + 1.0f);
+    setValue (resonance, r (0.0f, kind == bass ? 0.7f : 0.45f));
+    setValue (filterDrive, r (0.0f, 0.6f));
+    setValue (keyTrack, r (0.3f, 0.8f));
+
+    switch (kind)
+    {
+        case pad:
+            setValue (uniVoices, (float) random.nextInt (3) + 1.0f);
+            setValue (uniDetune, r (0.15f, 0.5f));
+            setValue (cutoff, r (600.0f, 4000.0f));
+            setValue (filterEnv, r (-0.1f, 0.3f));
+            setValue (aAttack, r (0.2f, 2.5f));
+            setValue (aRelease, r (0.8f, 4.0f));
+            setValue (fAttack, r (0.3f, 3.0f));
+            setValue (fDecay, r (1.0f, 5.0f));
+            setValue (fSustain, r (0.3f, 0.8f));
+            setValue (fRelease, r (1.0f, 4.0f));
+            setValue (chorusMode, (float) random.nextInt (3) + 1.0f);
+            setValue (reverbOn, 1.0f);
+            setValue (reverbSize, r (0.5f, 0.9f));
+            setValue (reverbMix, r (0.25f, 0.5f));
+            setValue (lfoFilter, chance (0.5f) ? r (0.05f, 0.3f) : 0.0f);
+            setValue (lfoRate, r (0.1f, 1.0f));
+            break;
+        case pluck:
+            setValue (cutoff, r (200.0f, 1500.0f));
+            setValue (filterEnv, r (0.35f, 0.7f));
+            setValue (fAttack, 0.001f);
+            setValue (fDecay, r (0.12f, 0.6f));
+            setValue (fSustain, r (0.0f, 0.15f));
+            setValue (aDecay, r (0.3f, 1.2f));
+            setValue (aSustain, r (0.0f, 0.2f));
+            setValue (aRelease, r (0.2f, 0.8f));
+            setValue (chorusMode, chance (0.6f) ? 1.0f : 0.0f);
+            setValue (delayOn, 1.0f);
+            setValue (delayMix, r (0.15f, 0.35f));
+            setValue (reverbOn, chance (0.6f) ? 1.0f : 0.0f);
+            setValue (reverbMix, r (0.1f, 0.3f));
+            break;
+        case bass:
+            setValue (oscOctave, chance (0.7f) ? 1.0f : 0.0f);
+            setValue (subLevel, r (0.4f, 1.0f));
+            setValue (cutoff, r (150.0f, 900.0f));
+            setValue (filterEnv, r (0.2f, 0.6f));
+            setValue (fDecay, r (0.1f, 0.5f));
+            setValue (fSustain, r (0.0f, 0.3f));
+            setValue (aRelease, r (0.05f, 0.25f));
+            setValue (voiceMode, chance (0.6f) ? 2.0f : 1.0f);
+            setValue (glide, chance (0.5f) ? r (0.15f, 0.35f) : 0.0f);
+            setValue (filterDrive, r (0.2f, 0.7f));
+            break;
+        case lead:
+            setValue (voiceMode, (float) random.nextInt (3));
+            setValue (glide, chance (0.6f) ? r (0.15f, 0.4f) : 0.0f);
+            setValue (cutoff, r (1000.0f, 6000.0f));
+            setValue (filterEnv, r (0.0f, 0.4f));
+            setValue (uniVoices, chance (0.4f) ? 1.0f : 0.0f);
+            setValue (lfoPitch, r (0.03f, 0.12f));
+            setValue (lfoDelay, r (0.2f, 0.8f));
+            setValue (lfoShape, 1.0f);
+            setValue (lfoRate, r (4.0f, 6.0f));
+            setValue (delayOn, 1.0f);
+            setValue (delayMix, r (0.1f, 0.3f));
+            setValue (reverbOn, 1.0f);
+            setValue (reverbMix, r (0.1f, 0.25f));
+            break;
+        case keys:
+            setValue (cutoff, r (800.0f, 3500.0f));
+            setValue (filterEnv, r (0.15f, 0.45f));
+            setValue (fDecay, r (0.4f, 1.5f));
+            setValue (fSustain, r (0.1f, 0.4f));
+            setValue (aDecay, r (1.0f, 3.0f));
+            setValue (aSustain, r (0.2f, 0.6f));
+            setValue (aRelease, r (0.3f, 1.0f));
+            setValue (chorusMode, (float) random.nextInt (3) + 1.0f);
+            setValue (reverbOn, chance (0.7f) ? 1.0f : 0.0f);
+            setValue (reverbMix, r (0.1f, 0.3f));
+            break;
+    }
+
+    // Sometimes add some colour
+    if (chance (0.3f))
+    {
+        setValue (phaserOn, 1.0f);
+        setValue (phaserRate, r (0.1f, 0.8f));
+        setValue (phaserMix, r (0.3f, 0.6f));
+    }
+    if (chance (0.3f))
+    {
+        setValue (tapeOn, 1.0f);
+        setValue (tapeWow, r (0.1f, 0.5f));
+        setValue (tapeFlutter, r (0.05f, 0.3f));
+    }
+    if (chance (0.25f))
+    {
+        setValue (driveOn, 1.0f);
+        setValue (driveAmount, r (0.1f, 0.5f));
+    }
+
+    currentName = "Random " + juce::String (random.nextInt ({ 100, 1000 }));
+}

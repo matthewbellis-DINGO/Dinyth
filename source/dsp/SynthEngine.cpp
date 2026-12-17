@@ -1,0 +1,637 @@
+#include "SynthEngine.h"
+#include "../Params.h"
+
+namespace dsp
+{
+    //==============================================================================
+    void Voice::prepare (int index)
+    {
+        random = Random (0x9e3779b9u * (uint32_t) (index + 1));
+        // Each voice is a little different, like the parts in an old synth
+        driftPitch = random.bipolar();
+        driftCutoff = random.bipolar();
+        for (auto& d : copyDrift)
+            d = random.bipolar();
+        wanderTarget = random.bipolar();
+        wanderCountdown = (int) (random.next() % 600);
+    }
+
+    void Voice::start (int newNote, float newVelocity, float glideFrom, bool retrigger, bool resetPhase, int stack)
+    {
+        const auto wasActive = isActive();
+        note = newNote;
+        velocity = newVelocity;
+        targetPitch = (float) newNote;
+        pitch = glideFrom >= 0.0f ? glideFrom : targetPitch;
+        keyDown = true;
+        sustained = false;
+
+        if (! wasActive)
+        {
+            for (auto& l : ladder)
+                l.reset();
+            for (auto& s : svf)
+                s.reset();
+        }
+
+        if (resetPhase)
+        {
+            // One oscillator starts at the same point every time (punchy); a stack starts
+            // scattered, so its copies don't line up and cancel each other.
+            for (int i = 0; i < 4; ++i)
+                osc[i].reset (stack == 1 && i == 0 ? 0.0f : random.unipolar());
+        }
+
+        if (retrigger)
+        {
+            ampEnv.noteOn();
+            filterEnv.noteOn();
+            pitchEnv.trigger();
+        }
+    }
+
+    void Voice::slideTo (int newNote, float)
+    {
+        note = newNote;
+        targetPitch = (float) newNote;
+        keyDown = true;
+        sustained = false;
+    }
+
+    void Voice::release()
+    {
+        keyDown = false;
+        sustained = false;
+        ampEnv.noteOff();
+        filterEnv.noteOff();
+    }
+
+    void Voice::kill()
+    {
+        ampEnv.kill();
+        filterEnv.kill();
+        keyDown = false;
+        sustained = false;
+        note = -1;
+    }
+
+    float Voice::fastTan (float x)
+    {
+        if (x < 0.8f)
+        {
+            const auto x2 = x * x;
+            return x * (1.0f + x2 * (0.333333f + x2 * (0.133333f + x2 * 0.053968f)));
+        }
+        return std::tan (std::min (x, 1.5f));
+    }
+
+    void Voice::render (float* left, float* right, int numSamples, const VoiceChunk& c)
+    {
+        // Take the envelope times from the engine, keeping where each envelope is
+        ampEnv.attackCoef = c.ampTemplate.attackCoef;
+        ampEnv.decayCoef = c.ampTemplate.decayCoef;
+        ampEnv.releaseCoef = c.ampTemplate.releaseCoef;
+        ampEnv.sustain = c.ampTemplate.sustain;
+        filterEnv.attackCoef = c.filterTemplate.attackCoef;
+        filterEnv.decayCoef = c.filterTemplate.decayCoef;
+        filterEnv.releaseCoef = c.filterTemplate.releaseCoef;
+        filterEnv.sustain = c.filterTemplate.sustain;
+        pitchEnv.coef = c.pitchEnvCoef;
+        noiseTone.setCutoff (9000.0f, c.sampleRate);
+
+        // Slow analogue wander
+        if (--wanderCountdown <= 0)
+        {
+            wanderTarget = random.bipolar();
+            wanderCountdown = 300 + (int) (random.next() % 900);
+        }
+        wander += (wanderTarget - wander) * 0.004f;
+
+        const auto driftSemis = c.vintage * (0.07f * driftPitch + 0.06f * wander);
+        const auto driftOct = c.vintage * 0.25f * driftCutoff;
+        float copyRatio[4];
+        for (int s = 0; s < 4; ++s)
+            copyRatio[s] = c.detuneRatio[s] * (1.0f + c.vintage * 0.0012f * copyDrift[s]);
+
+        const auto velocityGain = 1.0f - c.ampVel + c.ampVel * std::pow (velocity, 1.3f);
+        const auto keyOct = c.keyTrack * ((float) note - 60.0f) / 12.0f;
+        const auto velOct = c.filterVelOct * (velocity - 1.0f);
+        const auto maxCutoff = std::min (20000.0f, 0.42f * c.sampleRate);
+        const auto stereo = c.stack > 1;
+        const auto invRate = 1.0f / c.sampleRate;
+
+        for (int i = 0; i < numSamples; ++i)
+        {
+            if (c.glideCoef > 0.0f)
+                pitch = targetPitch + (pitch - targetPitch) * c.glideCoef;
+            else
+                pitch = targetPitch;
+
+            const auto lfoValue = c.lfo[i];
+            const auto semis = pitch + c.pitchOffset + c.pitchMod[i] + pitchEnv.process() * c.pitchEnvSemis + driftSemis;
+            const auto dt = 440.0f * std::exp2 ((semis - 69.0f) * (1.0f / 12.0f)) * invRate;
+
+            const auto width = juce::jlimit (0.0f, 0.95f, c.pulseWidth + c.pwmDepth * 0.9f * (0.5f + 0.5f * lfoValue));
+            const auto duty = Params::pulseDuty (width);
+
+            float l = 0.0f, r = 0.0f, low = 0.0f;
+            for (int s = 0; s < c.stack; ++s)
+            {
+                float saw, pulse, sub;
+                osc[s].process (dt * copyRatio[s], duty, saw, pulse, sub);
+                const auto tone = (saw * c.sawLevel + pulse * c.pulseLevel) * c.stackGain;
+                l += tone * c.panLeft[s];
+                r += tone * c.panRight[s];
+                if (s == 0)
+                    low = sub * c.subLevel;
+            }
+
+            if (c.noiseLevel > 0.0f)
+                low += noiseTone.process (random.bipolar()) * c.noiseLevel * 1.4f;
+            l += low * 0.7071f;
+            r += low * 0.7071f;
+
+            const auto env = filterEnv.process();
+            const auto cutoffOct = c.cutoffOct + keyOct + c.filterEnvOct * env + c.lfoFilterOct * lfoValue + velOct + driftOct;
+            const auto hz = juce::jlimit (16.0f, maxCutoff, std::exp2 (cutoffOct));
+            const auto g = fastTan (pi * hz * invRate);
+
+            float yl, yr;
+            if (c.filterMode == 0)
+            {
+                yl = ladder[0].process (l, g, c.ladderK, c.drive);
+                yr = stereo ? ladder[1].process (r, g, c.ladderK, c.drive) : yl;
+            }
+            else
+            {
+                const auto mode = c.filterMode - 1;
+                yl = svf[0].process (l, g, c.svfK, c.drive, mode);
+                yr = stereo ? svf[1].process (r, g, c.svfK, c.drive, mode) : yl;
+            }
+
+            const auto amp = ampEnv.process() * velocityGain * (1.0f - c.lfoAmp * 0.5f * (1.0f - lfoValue));
+            left[i] += yl * amp;
+            right[i] += yr * amp;
+        }
+    }
+
+    //==============================================================================
+    void SynthEngine::prepare (double newSampleRate, int maxBlockSize)
+    {
+        sampleRate = newSampleRate;
+        osRate = (float) (sampleRate * 2.0);
+        maxBlock = 512;
+        juce::ignoreUnused (maxBlockSize);
+
+        oversampler = std::make_unique<juce::dsp::Oversampling<float>> (
+            2, 1, juce::dsp::Oversampling<float>::filterHalfBandPolyphaseIIR, true, false);
+        oversampler->initProcessing ((size_t) maxBlock);
+
+        mix.setSize (2, maxBlock);
+        lfoBuffer.assign ((size_t) maxBlock * 2, 0.0f);
+        pitchModBuffer.assign ((size_t) maxBlock * 2, 0.0f);
+
+        for (int i = 0; i < maxVoices; ++i)
+            voices[i].prepare (i);
+
+        // These smoothers step once per 32-sample chunk
+        const auto chunkRate = osRate / 32.0f;
+        for (auto* s : { &sCutoff, &sReso, &sSaw, &sPulse, &sSub, &sNoise, &sWidth, &sPwm, &sDrive, &sEnvAmt, &sLfoFilter, &sHpf })
+            s->setTime (0.015f, chunkRate);
+        bend.setTime (0.005f, chunkRate);
+        lfoSmooth.setCutoff (300.0f, osRate);
+        driveAmount.setTime (0.02f, osRate);
+        driveMix.setTime (0.02f, osRate);
+
+        reset();
+    }
+
+    void SynthEngine::reset()
+    {
+        allNotesOff (true);
+        sustainPedal = false;
+        modWheel = 0.0f;
+        bendTarget = 0.0f;
+        bend.reset (0.0f);
+        lastPitch = -1.0f;
+        if (oversampler)
+            oversampler->reset();
+        for (auto& h : hpf)
+            h.reset();
+        for (auto& t : driveTone)
+            t.reset();
+        firstChunk = true;
+    }
+
+    int SynthEngine::activeVoiceCount() const
+    {
+        int count = 0;
+        for (auto& v : voices)
+            if (v.isActive())
+                ++count;
+        return count;
+    }
+
+    void SynthEngine::process (juce::AudioBuffer<float>& buffer, const juce::MidiBuffer& midi,
+                               const EngineParams& params, const TempoInfo& tempo)
+    {
+        const auto numSamples = buffer.getNumSamples();
+        const auto numChannels = buffer.getNumChannels();
+        blockTempo = tempo;
+
+        if (params.voiceMode != lastVoiceMode)
+        {
+            allNotesOff (false);
+            lastVoiceMode = params.voiceMode;
+        }
+
+        for (int start = 0; start < numSamples; start += maxBlock)
+        {
+            const auto length = std::min (maxBlock, numSamples - start);
+            blockStartSample = start;
+            processSlice (start, length, midi, params);
+
+            // Leave plenty of headroom: 8 voices of stacked saws add up fast
+            mix.applyGain (0, length, outputGain);
+            if (numChannels >= 2)
+            {
+                buffer.copyFrom (0, start, mix, 0, 0, length);
+                buffer.copyFrom (1, start, mix, 1, 0, length);
+                for (int ch = 2; ch < numChannels; ++ch)
+                    buffer.clear (ch, start, length);
+            }
+            else if (numChannels == 1)
+            {
+                buffer.copyFrom (0, start, mix.getReadPointer (0), length, 0.5f);
+                buffer.addFrom (0, start, mix, 1, 0, length, 0.5f);
+            }
+        }
+    }
+
+    void SynthEngine::processSlice (int start, int numSamples, const juce::MidiBuffer& midi, const EngineParams& params)
+    {
+        juce::dsp::AudioBlock<float> block (mix.getArrayOfWritePointers(), 2, (size_t) numSamples);
+        block.clear();
+        auto os = oversampler->processSamplesUp (block);
+        os.clear();
+        osLeft = os.getChannelPointer (0);
+        osRight = os.getChannelPointer (1);
+
+        int cursor = 0;
+        for (const auto metadata : midi)
+        {
+            const auto position = metadata.samplePosition - start;
+            if (position < 0)
+                continue;
+            if (position >= numSamples)
+                break;
+            renderVoices (cursor * 2, position * 2, params);
+            cursor = position;
+            handleMidi (metadata.getMessage(), params);
+        }
+        renderVoices (cursor * 2, numSamples * 2, params);
+
+        // The high-pass filter and the drive run at the high rate too, so the drive stays clean
+        const auto osLength = numSamples * 2;
+        const auto hpfHz = Params::hpfHz (sHpf.value);
+        for (auto& h : hpf)
+            h.setCutoff (hpfHz, osRate);
+
+        const auto character = params.macroCharacter;
+        const auto driveWanted = params.driveOn || character > 0.001f;
+        const auto amountTarget = juce::jlimit (0.0f, 1.0f, (params.driveOn ? params.driveAmount : 0.0f) + 0.5f * character);
+        const auto toneHz = 1500.0f * std::pow (13.3f, params.driveTone);
+        for (auto& t : driveTone)
+            t.setCutoff (toneHz, osRate);
+
+        if (driveWanted || driveMix.value > 0.0001f)
+        {
+            for (int i = 0; i < osLength; ++i)
+            {
+                const auto mixAmount = driveMix.process (driveWanted ? 1.0f : 0.0f);
+                const auto amount = driveAmount.process (amountTarget);
+                const auto gain = 1.0f + 12.0f * std::pow (amount, 1.3f);
+                const auto bias = 0.15f * amount;
+                const auto makeup = 1.0f / (0.6f + 0.4f * std::sqrt (gain));
+                const auto offset = softClip (bias);
+
+                for (int ch = 0; ch < 2; ++ch)
+                {
+                    auto* data = ch == 0 ? osLeft : osRight;
+                    const auto x = hpf[ch].process (data[i]);
+                    const auto driven = driveTone[ch].process ((softClip (x * gain + bias) - offset) * makeup);
+                    data[i] = x + (driven - x) * mixAmount;
+                }
+            }
+        }
+        else
+        {
+            for (int i = 0; i < osLength; ++i)
+            {
+                osLeft[i] = hpf[0].process (osLeft[i]);
+                osRight[i] = hpf[1].process (osRight[i]);
+            }
+        }
+
+        oversampler->processSamplesDown (block);
+    }
+
+    void SynthEngine::renderVoices (int osStart, int osEnd, const EngineParams& params)
+    {
+        constexpr int chunkSize = 32;
+        for (int pos = osStart; pos < osEnd; pos += chunkSize)
+        {
+            const auto length = std::min (chunkSize, osEnd - pos);
+            prepareChunk (params, pos, length);
+
+            for (auto& voice : voices)
+                if (voice.isActive())
+                    voice.render (osLeft + pos, osRight + pos, length, chunk);
+        }
+    }
+
+    void SynthEngine::prepareChunk (const EngineParams& p, int osPosition, int length)
+    {
+        const auto motion = p.macroMotion;
+
+        const auto targetCutoff = std::log2 (p.cutoff) + p.macroTone * 3.0f;
+        const auto targetPwm = juce::jlimit (0.0f, 1.0f, p.pwmDepth + 0.5f * motion);
+        const auto targetLfoFilter = juce::jlimit (0.0f, 1.0f, p.lfoFilter + 0.5f * motion);
+        const auto targetDrive = 1.0f + 5.0f * p.filterDrive * p.filterDrive;
+
+        if (firstChunk)
+        {
+            sCutoff.reset (targetCutoff);
+            sReso.reset (p.resonance);
+            sSaw.reset (p.sawLevel);
+            sPulse.reset (p.pulseLevel);
+            sSub.reset (p.subLevel);
+            sNoise.reset (p.noiseLevel);
+            sWidth.reset (p.pulseWidth);
+            sPwm.reset (targetPwm);
+            sDrive.reset (targetDrive);
+            sEnvAmt.reset (p.filterEnv);
+            sLfoFilter.reset (targetLfoFilter);
+            sHpf.reset (p.hpf);
+            firstChunk = false;
+        }
+
+        chunk.sampleRate = osRate;
+        chunk.cutoffOct = sCutoff.process (targetCutoff);
+        const auto reso = sReso.process (p.resonance);
+        chunk.sawLevel = sSaw.process (p.sawLevel);
+        chunk.pulseLevel = sPulse.process (p.pulseLevel);
+        chunk.subLevel = sSub.process (p.subLevel);
+        chunk.noiseLevel = sNoise.process (p.noiseLevel);
+        chunk.pulseWidth = sWidth.process (p.pulseWidth);
+        chunk.pwmDepth = sPwm.process (targetPwm);
+        chunk.drive = sDrive.process (targetDrive);
+        chunk.filterEnvOct = sEnvAmt.process (p.filterEnv) * 7.0f;
+        const auto lfoFilter = sLfoFilter.process (targetLfoFilter);
+        chunk.lfoFilterOct = 4.0f * lfoFilter * std::sqrt (lfoFilter);
+        sHpf.process (p.hpf);
+
+        // The stack: copies spread evenly across the detune and the stereo field
+        static const float positions[4][4] = {
+            { 0.0f, 0.0f, 0.0f, 0.0f },
+            { -0.5f, 0.5f, 0.0f, 0.0f },
+            { -1.0f, 0.0f, 1.0f, 0.0f },
+            { -1.0f, -1.0f / 3.0f, 1.0f / 3.0f, 1.0f },
+        };
+        chunk.stack = juce::jlimit (1, 4, p.stackVoices);
+        const auto spreadCents = 40.0f * p.detune * std::sqrt (p.detune);
+        for (int s = 0; s < 4; ++s)
+        {
+            const auto position = positions[chunk.stack - 1][s];
+            chunk.detuneRatio[s] = std::exp2 (spreadCents * position / 1200.0f);
+            const auto angle = (position * (chunk.stack > 1 ? p.spread : 0.0f) + 1.0f) * pi * 0.25f;
+            chunk.panLeft[s] = std::cos (angle);
+            chunk.panRight[s] = std::sin (angle);
+        }
+        chunk.stackGain = 1.0f / std::sqrt ((float) chunk.stack);
+
+        chunk.pitchOffset = (float) (p.octave * 12 + p.tune);
+        chunk.filterMode = p.filterMode;
+        chunk.ladderK = 4.15f * reso;
+        chunk.svfK = 2.0f * (1.0f - 0.985f * reso);
+        chunk.keyTrack = p.keyTrack;
+        chunk.filterVelOct = p.filterVel * 3.0f;
+        chunk.lfoAmp = p.lfoAmp;
+        chunk.ampVel = p.ampVel;
+        chunk.pitchEnvSemis = p.pEnvAmount;
+        chunk.vintage = juce::jlimit (0.0f, 1.0f, p.vintage + 0.5f * p.macroCharacter);
+
+        const auto glideTime = Params::glideSeconds (p.glide);
+        chunk.glideCoef = glideTime < 0.0005f ? 0.0f : std::exp (-3.0f / (glideTime * osRate));
+
+        chunk.ampTemplate.setTimes (p.aAttack, p.aDecay, p.aSustain, p.aRelease, osRate);
+        chunk.filterTemplate.setTimes (p.fAttack, p.fDecay, p.fSustain, p.fRelease, osRate);
+        chunk.pitchEnvCoef = std::exp (-4.6f / (std::max (p.pEnvDecay, 0.001f) * osRate));
+
+        // The LFO, either free in Hz or locked to the song
+        const auto& tempo = blockTempo;
+        float step;
+        if (p.lfoSync)
+        {
+            const auto cycleBeats = Params::lfoDivisionBeats (p.lfoDivision);
+            step = (float) (tempo.bpm / 60.0 / cycleBeats / osRate);
+            if (tempo.isPlaying && ! p.lfoRetrig)
+            {
+                const auto seconds = ((double) blockStartSample * 2.0 + osPosition) / osRate;
+                const auto ppq = tempo.ppqAtBlockStart + seconds * tempo.bpm / 60.0;
+                lfo.setPhase ((float) std::fmod (ppq / cycleBeats, 1.0));
+            }
+        }
+        else
+        {
+            step = p.lfoRate / osRate;
+        }
+
+        const auto bendSemis = bend.process (bendTarget * p.bendRange);
+        const auto vibratoAmount = juce::jlimit (0.0f, 1.0f, p.lfoPitch + 0.12f * motion + 0.5f * modWheel * p.modWheelVib);
+        const auto vibrato = Params::vibratoSemitones (vibratoAmount);
+
+        for (int i = 0; i < length; ++i)
+        {
+            const auto value = lfoSmooth.process (lfo.process (p.lfoShape, step));
+            lfoBuffer[(size_t) i] = value;
+            pitchModBuffer[(size_t) i] = bendSemis + vibrato * value;
+        }
+        chunk.lfo = lfoBuffer.data();
+        chunk.pitchMod = pitchModBuffer.data();
+    }
+
+    //==============================================================================
+    void SynthEngine::handleMidi (const juce::MidiMessage& m, const EngineParams& params)
+    {
+        if (m.isNoteOn())
+            noteOn (m.getNoteNumber(), m.getFloatVelocity(), params);
+        else if (m.isNoteOff())
+            noteOff (m.getNoteNumber(), params);
+        else if (m.isPitchWheel())
+            bendTarget = juce::jlimit (-1.0f, 1.0f, (float) (m.getPitchWheelValue() - 8192) / 8191.0f);
+        else if (m.isControllerOfType (1))
+            modWheel = (float) m.getControllerValue() / 127.0f;
+        else if (m.isSustainPedalOn())
+            sustainPedal = true;
+        else if (m.isSustainPedalOff())
+        {
+            sustainPedal = false;
+            for (auto& v : voices)
+                if (v.sustained && ! v.keyDown)
+                    v.release();
+        }
+        else if (m.isAllNotesOff() || m.isAllSoundOff())
+            allNotesOff (m.isAllSoundOff());
+    }
+
+    Voice* SynthEngine::findVoiceFor (int note)
+    {
+        for (auto& v : voices)
+            if (v.isActive() && v.note == note)
+                return &v;
+        return nullptr;
+    }
+
+    void SynthEngine::noteOn (int note, float velocity, const EngineParams& p)
+    {
+        velocity = juce::jlimit (0.05f, 1.0f, velocity);
+
+        bool anyKeyDown = ! heldNotes.empty();
+        for (auto& v : voices)
+            anyKeyDown = anyKeyDown || v.keyDown;
+        if (! anyKeyDown)
+        {
+            if (p.lfoRetrig)
+                lfo.restart();
+            lfo.triggerFade (p.lfoDelay, osRate);
+        }
+
+        const auto glideOn = Params::glideSeconds (p.glide) >= 0.0005f;
+        const auto stack = juce::jlimit (1, 4, p.stackVoices);
+
+        if (p.voiceMode == 0)
+        {
+            auto* voice = findVoiceFor (note);
+            if (voice == nullptr)
+                for (auto& v : voices)
+                    if (! v.isActive())
+                    {
+                        voice = &v;
+                        break;
+                    }
+            if (voice == nullptr) // all busy: take the quietest released note, or else the oldest
+            {
+                for (auto& v : voices)
+                    if (v.isReleasing() && (voice == nullptr || v.level() < voice->level()))
+                        voice = &v;
+                if (voice == nullptr)
+                    for (auto& v : voices)
+                        if (voice == nullptr || v.startedAt < voice->startedAt)
+                            voice = &v;
+            }
+
+            const auto glideFrom = glideOn && lastPitch >= 0.0f ? lastPitch : -1.0f;
+            voice->start (note, velocity, glideFrom, true, ! voice->isActive(), stack);
+            voice->startedAt = ++noteCounter;
+        }
+        else
+        {
+            const auto legato = p.voiceMode == 2;
+            const auto wasHeld = ! heldNotes.empty();
+            for (size_t i = 0; i < heldNotes.size(); ++i)
+                if (heldNotes[i] == note)
+                {
+                    heldNotes.erase (heldNotes.begin() + (long) i);
+                    heldVelocities.erase (heldVelocities.begin() + (long) i);
+                    break;
+                }
+            heldNotes.push_back (note);
+            heldVelocities.push_back (velocity);
+
+            auto& voice = voices[0];
+            for (int i = 1; i < maxVoices; ++i)
+                if (voices[i].isActive())
+                    voices[i].release();
+
+            if (legato && wasHeld && voice.isActive())
+                voice.slideTo (note, velocity);
+            else
+            {
+                float glideFrom = -1.0f;
+                if (glideOn && ! legato)
+                    glideFrom = voice.isActive() ? voice.currentPitch() : lastPitch;
+                voice.start (note, velocity, glideFrom, true, ! voice.isActive(), stack);
+            }
+            voice.startedAt = ++noteCounter;
+        }
+
+        lastPitch = (float) note;
+    }
+
+    void SynthEngine::noteOff (int note, const EngineParams& p)
+    {
+        if (p.voiceMode == 0)
+        {
+            for (auto& v : voices)
+                if (v.isActive() && v.note == note && v.keyDown)
+                {
+                    if (sustainPedal)
+                    {
+                        v.keyDown = false;
+                        v.sustained = true;
+                    }
+                    else
+                        v.release();
+                }
+            return;
+        }
+
+        for (size_t i = 0; i < heldNotes.size(); ++i)
+            if (heldNotes[i] == note)
+            {
+                heldNotes.erase (heldNotes.begin() + (long) i);
+                heldVelocities.erase (heldVelocities.begin() + (long) i);
+                break;
+            }
+
+        auto& voice = voices[0];
+        if (! voice.isActive() || voice.note != note)
+            return;
+
+        if (! heldNotes.empty())
+        {
+            // Go back to the last key still held
+            const auto back = heldNotes.back();
+            if (p.voiceMode == 2)
+                voice.slideTo (back, heldVelocities.back());
+            else
+            {
+                const auto glideOn = Params::glideSeconds (p.glide) >= 0.0005f;
+                voice.start (back, heldVelocities.back(), glideOn ? voice.currentPitch() : -1.0f, true, false,
+                             juce::jlimit (1, 4, p.stackVoices));
+            }
+            lastPitch = (float) back;
+        }
+        else if (sustainPedal)
+        {
+            voice.keyDown = false;
+            voice.sustained = true;
+        }
+        else
+            voice.release();
+    }
+
+    void SynthEngine::allNotesOff (bool hard)
+    {
+        for (auto& v : voices)
+        {
+            if (hard)
+                v.kill();
+            else if (v.isActive())
+                v.release();
+        }
+        heldNotes.clear();
+        heldVelocities.clear();
+    }
+}

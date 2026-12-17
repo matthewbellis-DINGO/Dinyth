@@ -1,0 +1,78 @@
+#pragma once
+
+// A plain copy of every setting, taken once per audio block, so the audio code never touches
+// the parameter objects directly. Values are the real ones (Hz, seconds, indexes), not 0 to 1.
+struct EngineParams
+{
+    // Oscillators
+    int octave = 0;          // -2 to +2
+    int tune = 0;            // semitones
+    float sawLevel = 1.0f, pulseLevel = 0.0f, pulseWidth = 0.0f, pwmDepth = 0.0f;
+    float subLevel = 0.0f, noiseLevel = 0.0f;
+
+    // Stack
+    int stackVoices = 1;
+    float detune = 0.3f, spread = 0.7f, vintage = 0.25f;
+
+    // Filter
+    float hpf = 0.0f;        // 0 to 1 (see Params::hpfHz)
+    int filterMode = 0;
+    float cutoff = 7000.0f, resonance = 0.1f, filterEnv = 0.25f, keyTrack = 0.5f;
+    float filterVel = 0.2f, filterDrive = 0.2f;
+
+    // Envelopes
+    float fAttack = 0.005f, fDecay = 0.6f, fSustain = 0.4f, fRelease = 0.4f;
+    float aAttack = 0.003f, aDecay = 0.5f, aSustain = 1.0f, aRelease = 0.3f, ampVel = 0.5f;
+    float pEnvAmount = 0.0f, pEnvDecay = 0.15f;
+
+    // LFO
+    int lfoShape = 0;
+    bool lfoSync = false;
+    float lfoRate = 4.0f;
+    int lfoDivision = 8;
+    float lfoDelay = 0.0f;
+    bool lfoRetrig = false;
+    float lfoPitch = 0.0f, lfoFilter = 0.0f, lfoAmp = 0.0f;
+
+    // Voice
+    int voiceMode = 0;       // 0 poly, 1 mono, 2 legato
+    float glide = 0.0f;      // 0 to 1 (see Params::glideSeconds)
+    float bendRange = 2.0f;
+    float modWheelVib = 0.5f;
+
+    // Arpeggiator
+    bool arpOn = false;
+    int arpMode = 0, arpRate = 3, arpOctaves = 1;
+    float arpGate = 0.6f, arpSwing = 0.0f;
+    bool arpHold = false;
+
+    // Effects
+    bool driveOn = false;
+    float driveAmount = 0.3f, driveTone = 0.5f;
+    int chorusMode = 0;
+    bool phaserOn = false;
+    float phaserRate = 0.3f, phaserDepth = 0.7f, phaserFeedback = 0.4f, phaserMix = 0.5f;
+    bool tapeOn = false;
+    float tapeWow = 0.3f, tapeFlutter = 0.2f, tapeAge = 0.3f;
+    bool delayOn = false;
+    int delayTime = 3;
+    float delayFeedback = 0.35f, delayTone = 0.5f, delayMix = 0.25f;
+    bool delayPingPong = true;
+    bool reverbOn = false;
+    float reverbSize = 0.6f, reverbTone = 0.5f, reverbPreDelay = 20.0f, reverbMix = 0.3f;
+    bool pumpOn = false;
+    float pumpAmount = 0.5f;
+    int pumpRate = 1;
+
+    // Macros and master
+    float macroTone = 0.0f, macroMotion = 0.0f, macroSpace = 0.0f, macroCharacter = 0.0f;
+    float masterVolumeDb = 0.0f;
+};
+
+// What the song is doing right now (from the DAW), used by everything that syncs to tempo
+struct TempoInfo
+{
+    double bpm = 120.0;
+    double ppqAtBlockStart = 0.0; // position in beats (quarter notes)
+    bool isPlaying = false;
+};

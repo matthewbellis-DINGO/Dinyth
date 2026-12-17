@@ -1,0 +1,24 @@
+name: Linux CI Image
+
+# Left over from the pamplejuce template: it builds the template author's Linux image and
+# can't push it from this repo. Melody Maker only builds for Windows, so it never runs on its own.
+on:
+  workflow_dispatch:
+
+jobs:
+  build:
+    runs-on: ubuntu-latest
+    permissions:
+      packages: write
+      contents: read
+    steps:
+      - uses: actions/checkout@v7
+
+      - name: Login to ghcr
+        run: echo "${{ secrets.GITHUB_TOKEN }}" | docker login ghcr.io -u ${{ github.actor }} --password-stdin
+
+      - name: Build
+        run: docker build -t ghcr.io/sudara/pamplejuce-linux-ci:latest -f .github/docker/linux-ci.Dockerfile .
+
+      - name: Push
+        run: docker push ghcr.io/sudara/pamplejuce-linux-ci:latest

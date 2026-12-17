@@ -1,0 +1,192 @@
+#pragma once
+
+#include "DspHelpers.h"
+
+// The parts a voice is made of: the oscillator, the filters and the envelopes.
+namespace dsp
+{
+    // One Juno-style oscillator: a sawtooth, a pulse and a square one octave down (the sub),
+    // all locked to one phase so they stay in tune with each other.
+    struct DcoOscillator
+    {
+        float phase = 0.0f, subPhase = 0.0f;
+
+        void reset (float startPhase)
+        {
+            phase = startPhase;
+            subPhase = startPhase * 0.5f;
+        }
+
+        // dt: phase step per sample (frequency / sample rate). duty: the pulse's high part (0.05 to 0.5).
+        void process (float dt, float duty, float& saw, float& pulse, float& sub)
+        {
+            dt = std::min (dt, 0.45f);
+
+            saw = 2.0f * phase - 1.0f - polyBlep (phase, dt);
+
+            auto p = phase < duty ? 1.0f : -1.0f;
+            p += polyBlep (phase, dt);
+            auto fallAt = phase - duty;
+            if (fallAt < 0.0f)
+                fallAt += 1.0f;
+            p -= polyBlep (fallAt, dt);
+            pulse = p - (2.0f * duty - 1.0f); // take out the offset a thin pulse has
+
+            const auto halfDt = dt * 0.5f;
+            auto s = subPhase < 0.5f ? 1.0f : -1.0f;
+            s += polyBlep (subPhase, halfDt);
+            auto subFall = subPhase - 0.5f;
+            if (subFall < 0.0f)
+                subFall += 1.0f;
+            s -= polyBlep (subFall, halfDt);
+            sub = s;
+
+            phase += dt;
+            if (phase >= 1.0f)
+                phase -= 1.0f;
+            subPhase += halfDt;
+            if (subPhase >= 1.0f)
+                subPhase -= 1.0f;
+        }
+    };
+
+    // The warm 4-pole (24 dB) ladder filter, the kind in the Juno and the Moog. Built from four
+    // zero-delay-feedback one-pole stages, with a soft clipper where the resonance feeds back,
+    // so it saturates gently and can whistle (self-oscillate) without blowing up.
+    struct LadderFilter
+    {
+        float s[4] {};
+
+        void reset() { s[0] = s[1] = s[2] = s[3] = 0.0f; }
+
+        // g: tan(pi * cutoff / sampleRate). k: resonance, 0 to 4 (4 = self-oscillation). drive: 1 up.
+        float process (float x, float g, float k, float drive)
+        {
+            const auto G = g / (1.0f + g);
+            const auto b = 1.0f / (1.0f + g);
+            const auto G2 = G * G;
+            const auto S = b * (G2 * G * s[0] + G2 * s[1] + G * s[2] + s[3]);
+            const auto G4 = G2 * G2;
+
+            // Lost bass at high resonance is partly given back, so the sound doesn't thin out
+            const auto input = x * drive * (1.0f + 0.45f * k);
+            auto u = softClip ((input - k * S) / (1.0f + k * G4));
+
+            for (auto& state : s)
+            {
+                const auto v = (u - state) * G;
+                const auto y = v + state;
+                state = y + v;
+                u = y;
+            }
+            return u / std::sqrt (drive);
+        }
+    };
+
+    // A 2-pole state-variable filter (Andrew Simper / Cytomic's design): low, band or high.
+    struct SvfFilter
+    {
+        float ic1 = 0.0f, ic2 = 0.0f;
+
+        void reset() { ic1 = ic2 = 0.0f; }
+
+        // mode: 0 low, 1 band, 2 high. k = 1 / Q.
+        float process (float x, float g, float k, float drive, int mode)
+        {
+            const auto v0 = softClip (x * drive * 0.7f) / 0.7f;
+            const auto a1 = 1.0f / (1.0f + g * (g + k));
+            const auto a2 = g * a1;
+            const auto a3 = g * a2;
+            const auto v3 = v0 - ic2;
+            const auto v1 = a1 * ic1 + a2 * v3;
+            const auto v2 = ic2 + a2 * ic1 + a3 * v3;
+            ic1 = 2.0f * v1 - ic1;
+            ic2 = 2.0f * v2 - ic2;
+
+            float y;
+            if (mode == 0)
+                y = v2;
+            else if (mode == 1)
+                y = v1 * std::max (k, 0.25f) * 1.5f; // band: keep the peak level steady as Q changes
+            else
+                y = v0 - k * v1 - v2;
+            return y / std::sqrt (drive);
+        }
+    };
+
+    // An analogue-style ADSR: the attack curves like a charging capacitor, decay and release
+    // fall away exponentially. Restarting it never jumps back to zero (so no clicks).
+    struct Envelope
+    {
+        enum class Stage { idle, attack, decay, release };
+        Stage stage = Stage::idle;
+        float level = 0.0f;
+        float attackCoef = 0.0f, decayCoef = 0.0f, releaseCoef = 0.0f, sustain = 1.0f;
+
+        static constexpr float attackTarget = 1.3f;
+
+        void setTimes (float attack, float decay, float sustainLevel, float release, float sampleRate)
+        {
+            // attack: reaches 1.0 in `attack` seconds while heading for 1.3
+            attackCoef = std::exp (-1.4663f / (std::max (attack, 0.0005f) * sampleRate));
+            // decay and release: 99% of the way there in the given time
+            decayCoef = std::exp (-4.6f / (std::max (decay, 0.001f) * sampleRate));
+            releaseCoef = std::exp (-4.6f / (std::max (release, 0.001f) * sampleRate));
+            sustain = sustainLevel;
+        }
+
+        void noteOn() { stage = Stage::attack; }
+        void noteOff()
+        {
+            if (stage != Stage::idle)
+                stage = Stage::release;
+        }
+        void kill()
+        {
+            stage = Stage::idle;
+            level = 0.0f;
+        }
+        bool isActive() const { return stage != Stage::idle; }
+
+        float process()
+        {
+            switch (stage)
+            {
+                case Stage::idle: break;
+                case Stage::attack:
+                    level = attackTarget + (level - attackTarget) * attackCoef;
+                    if (level >= 1.0f)
+                    {
+                        level = 1.0f;
+                        stage = Stage::decay;
+                    }
+                    break;
+                case Stage::decay:
+                    level = sustain + (level - sustain) * decayCoef;
+                    break;
+                case Stage::release:
+                    level *= releaseCoef;
+                    if (level < 0.0001f)
+                    {
+                        level = 0.0f;
+                        stage = Stage::idle;
+                    }
+                    break;
+            }
+            return level;
+        }
+    };
+
+    // The pitch envelope: jumps to 1 at the start of a note and falls back to 0
+    struct DecayEnvelope
+    {
+        float level = 0.0f, coef = 0.0f;
+        void setTime (float seconds, float sampleRate) { coef = std::exp (-4.6f / (std::max (seconds, 0.001f) * sampleRate)); }
+        void trigger() { level = 1.0f; }
+        float process()
+        {
+            level *= coef;
+            return level;
+        }
+    };
+}

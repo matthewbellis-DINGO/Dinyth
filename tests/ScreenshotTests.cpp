@@ -1,0 +1,31 @@
+#include "helpers/test_helpers.h"
+#include <PluginEditor.h>
+#include <catch2/catch_test_macros.hpp>
+
+// Opens the editor and checks every page can be drawn.
+// Set DINYTH_SCREENSHOT_DIR to a folder to also save a picture of each page.
+TEST_CASE ("Every page draws", "[editor]")
+{
+    const auto folderPath = juce::SystemStats::getEnvironmentVariable ("DINYTH_SCREENSHOT_DIR", {});
+    runWithinPluginEditor ([&] (PluginProcessor& plugin) {
+        auto* editor = dynamic_cast<PluginEditor*> (plugin.getActiveEditor());
+        REQUIRE (editor != nullptr);
+        editor->setSize (1100, 720);
+        for (int page = 0; page < 5; ++page)
+        {
+            editor->showPage (page);
+            auto image = editor->createComponentSnapshot (editor->getLocalBounds(), true, 1.0f);
+            CHECK (image.isValid());
+            if (folderPath.isNotEmpty())
+            {
+                const juce::File folder (folderPath);
+                folder.createDirectory();
+                auto file = folder.getChildFile ("page" + juce::String (page) + ".png");
+                file.deleteFile();
+                juce::FileOutputStream stream (file);
+                juce::PNGImageFormat png;
+                png.writeImageToStream (image, stream);
+            }
+        }
+    });
+}
