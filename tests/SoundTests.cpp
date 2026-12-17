@@ -184,3 +184,17 @@ TEST_CASE ("A big patch runs well faster than real time", "[cpu]")
     WARN ("CPU: 10 s of the heaviest patch rendered in " << seconds << " s (" << (seconds * 10.0) << "% of one core)");
     CHECK (seconds < 10.0);
 }
+
+TEST_CASE ("Switching Hold off stops a held arp", "[sound]")
+{
+    PluginProcessor plugin;
+    render::setParam (plugin, Params::ID::arpOn, 1.0f);
+    render::setParam (plugin, Params::ID::arpHold, 1.0f);
+    int noteAtEnd = 0;
+    render::play (plugin, { { 0.0, 0.5, 48 }, { 0.0, 0.5, 55 } }, 2.0, [&] (int block) {
+        if (block == 100) // about 1 s in, after the keys were let go
+            render::setParam (plugin, Params::ID::arpHold, 0.0f);
+        noteAtEnd = plugin.getArpNote();
+    });
+    CHECK (noteAtEnd == -1);
+}

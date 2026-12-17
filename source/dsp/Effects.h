@@ -134,6 +134,7 @@ namespace dsp
         float lfoPhase = 0.0f;
         int taps[14] {};
         Smoother wet;
+        bool hasTail = false;
     };
 
     // Ducks the volume on every beat, like a synth sidechained to a kick drum

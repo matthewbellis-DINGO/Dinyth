@@ -333,7 +333,16 @@ namespace dsp
                                float preDelayMs, float mix, bool on)
     {
         if (! on && wet.value < 0.0001f)
+        {
+            // Switched off: empty the tank, so switching back on starts clean
+            if (hasTail)
+            {
+                reset();
+                hasTail = false;
+            }
             return;
+        }
+        hasTail = true;
 
         const auto decay = 0.3f + 0.65f * size;
         const auto decayDiffusion2 = juce::jlimit (0.25f, 0.5f, decay + 0.15f);

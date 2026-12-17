@@ -105,6 +105,17 @@ namespace dsp
             wasOn = true;
         }
 
+        // Hold was switched off with no keys down: stop the held chord
+        if (! p.arpHold && physical.empty() && ! playing.empty())
+        {
+            playing.clear();
+            if (noteOn >= 0)
+                output.addEvent (juce::MidiMessage::noteOff (1, noteOn), 0);
+            noteOn = -1;
+            running = false;
+            currentNote.store (-1);
+        }
+
         // The song started or stopped: line the grid up with the new clock
         if (running && hostPlaying != wasHostPlaying)
         {

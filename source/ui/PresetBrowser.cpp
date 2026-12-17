@@ -66,13 +66,22 @@ void PresetBrowser::timerCallback()
 {
     // Pick up a preset loaded somewhere else (the arrows, a saved file) or a new user preset
     const auto name = presets.getCurrentName();
+    if (name != lastName)
+    {
+        refresh();
+        return;
+    }
+
+    // Look for new files in the presets folder every couple of seconds
+    if (++ticks % 10 != 0)
+        return;
     const auto files = PresetManager::userFolder().findChildFiles (juce::File::findFiles, false,
                                                                    juce::String ("*") + PresetManager::fileExtension);
     int userCount = 0;
     for (auto& e : all)
         if (e.factoryIndex < 0)
             ++userCount;
-    if (name != lastName || files.size() != userCount)
+    if (files.size() != userCount)
         refresh();
 }
 

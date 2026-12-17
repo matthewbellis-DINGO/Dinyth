@@ -41,6 +41,7 @@ private:
     std::vector<PresetManager::Entry> all, shown;
     juce::StringArray categoryNames;
     juce::String category, lastName;
+    int ticks = 0;
     CategoryModel categoryModel { *this };
     PresetModel presetModel { *this };
     juce::ListBox categories { "Categories", &categoryModel };

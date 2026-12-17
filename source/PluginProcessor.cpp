@@ -51,7 +51,7 @@ void PluginProcessor::setCurrentProgram (int index) { juce::ignoreUnused (index)
 const juce::String PluginProcessor::getProgramName (int index)
 {
     juce::ignoreUnused (index);
-    return presets.getCurrentName().isNotEmpty() ? presets.getCurrentName() : "Default";
+    return "Dinyth"; // a fixed name: hosts can ask for it from any thread
 }
 
 void PluginProcessor::changeProgramName (int index, const juce::String& newName) { juce::ignoreUnused (index, newName); }
