@@ -1,5 +1,6 @@
 #include "PluginProcessor.h"
 #include "PluginEditor.h"
+#include <map>
 
 // Fast access to every setting from the audio thread
 struct PluginProcessor::RawParams

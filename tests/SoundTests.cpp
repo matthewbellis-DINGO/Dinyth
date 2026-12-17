@@ -1,5 +1,7 @@
 #include "helpers/render_helpers.h"
 #include <catch2/catch_test_macros.hpp>
+#include <map>
+#include <set>
 
 // These play real notes through Dinyth and check what comes out.
 // Set DINYTH_RENDER_DIR to a folder to also save every factory preset as a WAV file.

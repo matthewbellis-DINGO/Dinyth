@@ -32,11 +32,12 @@ namespace dsp
         void advanceTo (int target, double startBeat, double beatsPerSample, const EngineParams& params);
         void playStep (int sample, double stepBeat, const EngineParams& params, double stepBeats);
         double stepTime (long index, double stepBeats, float swing) const;
-        std::vector<int> buildPattern (const EngineParams& params) const;
+        void buildPattern (const EngineParams& params);
 
         double sampleRate = 48000.0;
         std::vector<Held> physical; // keys down now, in the order pressed
         std::vector<Held> playing;  // what the arp plays: the keys down, or the held chord
+        std::vector<int> base, pattern; // scratch space for building the pattern
         juce::MidiBuffer output;
 
         bool wasOn = false;

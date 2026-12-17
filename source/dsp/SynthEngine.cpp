@@ -193,6 +193,8 @@ namespace dsp
 
         for (int i = 0; i < maxVoices; ++i)
             voices[i].prepare (i);
+        heldNotes.reserve (128);
+        heldVelocities.reserve (128);
 
         // These smoothers step once per 32-sample chunk
         const auto chunkRate = osRate / 32.0f;

@@ -1,27 +1,15 @@
 # Dinyth
 
-A JUCE audio plugin (VST3 and a standalone app) for Windows, made from Matthew's plugin
-template: Melody Maker's setup with none of its code.
+A psychedelic synth plugin (VST3 and a standalone app) for Windows: a Juno-style polysynth
+with a Tame Impala-flavoured effects rack (phaser, Juno chorus, tape, delay, plate reverb,
+pump), an arpeggiator, four macro knobs and 39 sounds.
 
-## Starting a new plugin from the template
+- **Install:** download the installer from [Releases](https://github.com/matthewbellis-DINGO/Dinyth/releases).
+- **Learn it:** the [user manual](https://claude.ai/artifact/JDdEcP3LFgAacnTU2uqi5M) explains
+  every control and has recipes for building sounds.
+- **Hover** over any control in the plugin and the help bar explains it.
 
-1. On GitHub, open **PluginTemplate** and press **Use this template**, then **Create a new
-   repository** (public). Name it after the plugin, with no spaces (e.g. `VocalChopper`).
-2. Clone it, with its submodules, next to the others in `D:\Plugin`:
-   ```powershell
-   git clone --recurse-submodules https://github.com/matthewbellis-DINGO/VocalChopper D:\Plugin\VocalChopper
-   ```
-3. Name it:
-   ```powershell
-   cd D:\Plugin\VocalChopper
-   .\new-plugin.ps1 -Name "Vocal Chopper" -Code Vch1 -Type Instrument
-   ```
-   `-Type` is `Instrument`, `Effect` or `Midi`. `-Code` is 4 characters, unique to the plugin.
-4. Build it and open Waveform: it's in the plugin list as the new name.
-   ```powershell
-   .\build.cmd
-   ```
-5. Commit and push. The cloud build runs the tests, pluginval and makes an installer.
+Made from Matthew's PluginTemplate (JUCE, CMake, pamplejuce).
 
 ## Everyday commands
 
@@ -35,7 +23,7 @@ template: Melody Maker's setup with none of its code.
 
 ## What's in here
 
-- `source/`: the plugin. `Params.h` holds its settings, `Theme.h` its colours.
+- `source/`: the plugin. `Params.h` holds its settings, `ui/Theme.h` its colours, `dsp/` the sound. See `CLAUDE.md` for the map.
 - `tests/`: Catch2 tests, run locally with `-Test` and in the cloud on every push.
 - `.github/workflows/build_and_test.yml`: the cloud build (Windows, MSVC), tests, pluginval,
   installer and releases.

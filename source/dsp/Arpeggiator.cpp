@@ -6,6 +6,11 @@ namespace dsp
     void Arpeggiator::prepare (double newSampleRate)
     {
         sampleRate = newSampleRate;
+        physical.reserve (128);
+        playing.reserve (128);
+        base.reserve (128);
+        pattern.reserve (512);
+        output.ensureSize (8192);
         reset();
     }
 
@@ -28,32 +33,31 @@ namespace dsp
         return origin + (double) index * stepBeats + swingOffset;
     }
 
-    std::vector<int> Arpeggiator::buildPattern (const EngineParams& p) const
+    void Arpeggiator::buildPattern (const EngineParams& p)
     {
-        std::vector<int> base;
+        base.clear();
+        pattern.clear();
         for (auto& h : playing)
             base.push_back (h.note);
         if (base.empty())
-            return base;
+            return;
 
         const auto mode = p.arpMode;
         if (mode != 4) // every mode except "As Played" goes low to high
             std::sort (base.begin(), base.end());
 
-        std::vector<int> notes;
         for (int octave = 0; octave < juce::jlimit (1, 3, p.arpOctaves); ++octave)
             for (auto n : base)
                 if (n + 12 * octave <= 127)
-                    notes.push_back (n + 12 * octave);
+                    pattern.push_back (n + 12 * octave);
 
         if (mode == 1) // Down
-            std::reverse (notes.begin(), notes.end());
-        else if (mode == 2 && notes.size() > 2) // Up-Down, without repeating the top and bottom
+            std::reverse (pattern.begin(), pattern.end());
+        else if (mode == 2 && pattern.size() > 2) // Up-Down, without repeating the top and bottom
         {
-            for (auto i = (int) notes.size() - 2; i >= 1; --i)
-                notes.push_back (notes[(size_t) i]);
+            for (auto i = (int) pattern.size() - 2; i >= 1; --i)
+                pattern.push_back (pattern[(size_t) i]);
         }
-        return notes;
     }
 
     void Arpeggiator::process (juce::MidiBuffer& midi, int numSamples, const EngineParams& p, const TempoInfo& tempo)
@@ -267,7 +271,7 @@ namespace dsp
             noteOn = -1;
         }
 
-        const auto pattern = buildPattern (p);
+        buildPattern (p);
         if (! pattern.empty())
         {
             int note;

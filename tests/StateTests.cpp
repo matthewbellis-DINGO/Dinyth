@@ -2,6 +2,7 @@
 #include "helpers/render_helpers.h"
 #include <PluginProcessor.h>
 #include <catch2/catch_test_macros.hpp>
+#include <map>
 
 // Everything the plugin keeps must survive the DAW saving and reopening the project.
 // Add a check here for every new thing that's saved.
@@ -37,7 +38,7 @@ TEST_CASE ("The sound and the preset name survive saving and reopening", "[state
     reopen (original, reopened);
     CHECK (reopened.presets.getCurrentName() == original.presets.getCurrentName());
     CHECK (std::abs (reopened.apvts.getRawParameterValue (Params::ID::cutoff)->load() - 1234.0f) < 1.0f);
-    CHECK (reopened.apvts.getRawParameterValue (Params::ID::chorusMode)->load() == 2.0f);
+    CHECK (juce::roundToInt (reopened.apvts.getRawParameterValue (Params::ID::chorusMode)->load()) == 2);
 }
 
 TEST_CASE ("A saved user preset loads back exactly", "[state][presets]")
