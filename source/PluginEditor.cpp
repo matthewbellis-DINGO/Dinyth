@@ -140,9 +140,32 @@ void MainView::savePreset()
     saveWindow->addButton ("Save", 1, juce::KeyPress (juce::KeyPress::returnKey));
     saveWindow->addButton ("Cancel", 0, juce::KeyPress (juce::KeyPress::escapeKey));
     saveWindow->enterModalState (true, juce::ModalCallbackFunction::create ([this] (int result) {
-        if (result == 1 && saveWindow != nullptr)
-            processor.presets.saveUser (saveWindow->getTextEditorContents ("name"));
+        if (result != 1 || saveWindow == nullptr)
+        {
+            saveWindow.reset();
+            return;
+        }
+        const auto name = saveWindow->getTextEditorContents ("name").trim();
         saveWindow.reset();
+        if (! PresetManager::userFileFor (name).existsAsFile())
+        {
+            processor.presets.saveUser (name);
+            return;
+        }
+
+        // Never write over one of your sounds without asking
+        juce::Component::SafePointer<MainView> safe (this);
+        juce::AlertWindow::showAsync (juce::MessageBoxOptions()
+                                          .withIconType (juce::MessageBoxIconType::QuestionIcon)
+                                          .withTitle ("Replace your sound?")
+                                          .withMessage ("You already have a sound called \"" + name + "\". Replace it with this one?")
+                                          .withButton ("Replace", 1)
+                                          .withButton ("Cancel", 0)
+                                          .withAssociatedComponent (this),
+                                      [safe, name] (int answer) {
+                                          if (answer == 1 && safe != nullptr)
+                                              safe->processor.presets.saveUser (name);
+                                      });
     }));
 }
 
@@ -215,10 +238,17 @@ void MainView::resized()
 }
 
 //==============================================================================
+int& PluginEditor::openWindows()
+{
+    static int count = 0; // message thread only
+    return count;
+}
+
 PluginEditor::PluginEditor (PluginProcessor& p) : AudioProcessorEditor (&p), processorRef (p), view (p)
 {
-    setLookAndFeel (&lookAndFeel);
-    juce::LookAndFeel::setDefaultLookAndFeel (&lookAndFeel);
+    ++openWindows();
+    setLookAndFeel (&lookAndFeel.get());
+    juce::LookAndFeel::setDefaultLookAndFeel (&lookAndFeel.get()); // pop-up menus and alerts use the default
     addAndMakeVisible (view);
     view.setSize (Theme::designWidth, Theme::designHeight);
 
@@ -234,7 +264,9 @@ PluginEditor::PluginEditor (PluginProcessor& p) : AudioProcessorEditor (&p), pro
 
 PluginEditor::~PluginEditor()
 {
-    juce::LookAndFeel::setDefaultLookAndFeel (nullptr);
+    // Only the last Dinyth window to close hands the default look back
+    if (--openWindows() == 0)
+        juce::LookAndFeel::setDefaultLookAndFeel (nullptr);
     setLookAndFeel (nullptr);
 }
 

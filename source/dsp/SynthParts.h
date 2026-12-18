@@ -168,6 +168,11 @@ namespace dsp
                     break;
                 case Stage::decay:
                     level = sustain + (level - sustain) * decayCoef;
+                    if (sustain < 0.0001 && level < 0.0001) // faded to nothing while held: done
+                    {
+                        level = 0.0;
+                        stage = Stage::idle;
+                    }
                     break;
                 case Stage::release:
                     level *= releaseCoef;

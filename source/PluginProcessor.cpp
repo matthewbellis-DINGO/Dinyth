@@ -43,7 +43,28 @@ const juce::String PluginProcessor::getName() const { return JucePlugin_Name; }
 bool PluginProcessor::acceptsMidi() const { return true; }
 bool PluginProcessor::producesMidi() const { return false; }
 bool PluginProcessor::isMidiEffect() const { return false; }
-double PluginProcessor::getTailLengthSeconds() const { return 6.0; }
+double PluginProcessor::getTailLengthSeconds() const
+{
+    // How long the sound can ring after the last note: the release, plus the echoes and the
+    // reverb dying down to -80 dB (worked out from the settings, capped at two minutes)
+    auto value = [this] (const char* id) { return (double) apvts.getRawParameterValue (id)->load(); };
+    const auto space = value (Params::ID::macroSpace);
+    auto tail = value (Params::ID::aRelease) + 0.5;
+    if (value (Params::ID::delayOn) > 0.5 || space > 0.001)
+    {
+        const auto feedback = juce::jlimit (0.01, 0.99, value (Params::ID::delayFeedback));
+        const auto bpm = 60.0; // a slow song: the longest the echoes can be
+        const auto seconds = Params::delayTimeBeats ((int) value (Params::ID::delayTime)) * 60.0 / bpm;
+        tail += seconds * (1.0 + std::log (1.0e-4) / std::log (feedback));
+    }
+    if (value (Params::ID::reverbOn) > 0.5 || space > 0.001)
+    {
+        // The plate's loop is about 0.73 s and loses (0.3 + 0.65 size)^2 each time round
+        const auto decay = 0.3 + 0.65 * value (Params::ID::reverbSize);
+        tail += 0.73 * std::log (1.0e-4) / std::log (decay * decay) + 0.3;
+    }
+    return std::min (tail, 120.0);
+}
 
 int PluginProcessor::getNumPrograms() { return 1; }
 int PluginProcessor::getCurrentProgram() { return 0; }
@@ -70,6 +91,11 @@ void PluginProcessor::prepareToPlay (double sampleRate, int samplesPerBlock)
     incoming.ensureSize (32768);
     incoming.clear();
     keyboardState.reset();
+    quietSamples = 0;
+    sleeping = false;
+
+    // What the host should allow for: the oversampling filters and the limiter's look-ahead
+    setLatencySamples (engine.latencySamples() + fx.latencySamples());
 }
 
 void PluginProcessor::releaseResources() {}
@@ -205,7 +231,19 @@ void PluginProcessor::processBlock (juce::AudioBuffer<float>& buffer, juce::Midi
     // The on-screen keyboard's notes join in
     keyboardState.processNextMidiBuffer (incoming, 0, numSamples, true);
 
-    readParams (params);
+    // Read the settings all at once. While a preset is being applied (on the screen's thread),
+    // keep last block's settings, so a block never hears half the old preset and half the new.
+    {
+        const auto sequence = presets.changeSequence.load (std::memory_order_acquire);
+        if ((sequence & 1u) == 0)
+        {
+            fresh = params;
+            readParams (fresh);
+            fresh.presetLevelDb = presets.getLevelDb();
+            if (presets.changeSequence.load (std::memory_order_acquire) == sequence)
+                params = fresh;
+        }
+    }
 
     // Where the song is, for everything that follows the tempo
     TempoInfo tempo;
@@ -242,9 +280,30 @@ void PluginProcessor::processBlock (juce::AudioBuffer<float>& buffer, juce::Midi
     params.arpWasRunning = arp.isRunning();
     const auto& notes = arp.process (incoming, numSamples, params, tempo);
 
+    // Nothing playing, nothing coming in, and every tail long gone: skip the work
+    if (notes.isEmpty() && engine.activeVoiceCount() == 0 && quietSamples >= (int) getSampleRate())
+    {
+        buffer.clear();
+        activeVoices.store (0);
+        sleeping = true;
+        midi.clear();
+        return;
+    }
+    if (sleeping)
+    {
+        engine.wakeUp(); // knobs moved while asleep jump straight to where they are
+        sleeping = false;
+    }
+
     juce::AudioBuffer<float> stereo (work.getArrayOfWritePointers(), 2, numSamples);
     engine.process (stereo, notes, params, tempo);
     fx.process (stereo.getWritePointer (0), stereo.getWritePointer (1), numSamples, params, tempo);
+
+    const auto loudest = std::max (stereo.getMagnitude (0, 0, numSamples), stereo.getMagnitude (1, 0, numSamples));
+    if (engine.activeVoiceCount() == 0 && loudest < 1.0e-6f)
+        quietSamples = std::min (quietSamples + numSamples, 1 << 30);
+    else
+        quietSamples = 0;
 
     if (buffer.getNumChannels() >= 2)
     {
@@ -302,6 +361,7 @@ void PluginProcessor::getStateInformation (juce::MemoryBlock& destData)
     state.setProperty ("editorWidth", editorWidth.load(), nullptr);
     state.setProperty ("editorHeight", editorHeight.load(), nullptr);
     state.setProperty ("presetName", presets.getCurrentName(), nullptr);
+    state.setProperty ("presetLevel", presets.getLevelDb(), nullptr);
 
     if (auto xml = state.createXml())
         copyXmlToBinary (*xml, destData);
@@ -317,8 +377,10 @@ void PluginProcessor::setStateInformation (const void* data, int sizeInBytes)
     editorWidth.store ((int) state.getProperty ("editorWidth", 1100));
     editorHeight.store ((int) state.getProperty ("editorHeight", 720));
     presets.setCurrentName (state.getProperty ("presetName", "Init").toString());
+    // Projects saved before preset levels existed kept their level in Volume: no extra level
+    presets.setLevelDb ((float) (double) state.getProperty ("presetLevel", 0.0));
 
-    for (auto property : { "editorWidth", "editorHeight", "presetName" })
+    for (auto property : { "editorWidth", "editorHeight", "presetName", "presetLevel" })
         state.removeProperty (property, nullptr);
     apvts.replaceState (state);
 }

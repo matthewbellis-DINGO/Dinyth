@@ -5,8 +5,21 @@ PresetManager::PresetManager (juce::AudioProcessorValueTreeState& state) : apvts
 {
 }
 
+namespace
+{
+    juce::File& userFolderOverride()
+    {
+        static juce::File folder;
+        return folder;
+    }
+}
+
+void PresetManager::setUserFolderForTests (const juce::File& folder) { userFolderOverride() = folder; }
+
 juce::File PresetManager::userFolder()
 {
+    if (userFolderOverride() != juce::File())
+        return userFolderOverride();
     return juce::File::getSpecialLocation (juce::File::userDocumentsDirectory).getChildFile ("Dinyth").getChildFile ("Presets");
 }
 
@@ -45,24 +58,36 @@ void PresetManager::setValue (const juce::String& id, float realValue)
 
 void PresetManager::resetToDefaults()
 {
-    applyAll ({});
+    applyAll ({}, initLevelDb());
 }
 
-void PresetManager::applyAll (const std::vector<std::pair<juce::String, float>>& values)
+float PresetManager::initLevelDb()
+{
+    return factoryPresets().front().levelDb;
+}
+
+void PresetManager::applyAll (const std::vector<std::pair<juce::String, float>>& values, float newLevelDb)
 {
     // Each setting goes straight from its old value to its new one, once. (Going through the
-    // defaults first would let the audio thread hear Init for a moment: the arp switching off
-    // and on, Mono flipping to Poly, and so on.)
+    // defaults first would let the audio thread hear Init for a moment.) Volume is yours: a
+    // preset never touches it; its own level goes in levelDb instead.
+    changeSequence.fetch_add (1, std::memory_order_acq_rel); // odd: the audio thread keeps the old settings
     for (auto* param : apvts.processor.getParameters())
         if (auto* p = dynamic_cast<juce::RangedAudioParameter*> (param))
         {
+            if (p->getParameterID() == Params::ID::masterVolume)
+                continue;
             auto target = p->getDefaultValue();
             for (auto& [id, value] : values)
                 if (id == p->getParameterID())
                     target = p->convertTo0to1 (value);
             if (! juce::approximatelyEqual (p->getValue(), target))
                 p->setValueNotifyingHost (target);
+            if (onApplyStepForTests)
+                onApplyStepForTests();
         }
+    levelDb.store (newLevelDb);
+    changeSequence.fetch_add (1, std::memory_order_acq_rel); // even again: take the new settings
 }
 
 void PresetManager::loadInit()
@@ -77,7 +102,7 @@ void PresetManager::loadFactory (int index)
     if (index < 0 || index >= (int) factory.size())
         return;
 
-    applyAll (factory[(size_t) index].values);
+    applyAll (factory[(size_t) index].values, factory[(size_t) index].levelDb);
     currentName = factory[(size_t) index].name;
 }
 
@@ -88,11 +113,23 @@ bool PresetManager::loadUserFile (const juce::File& file)
         return false;
 
     std::vector<std::pair<juce::String, float>> values;
+    float oldStyleVolume = 0.0f;
     for (auto* child : xml->getChildWithTagNameIterator ("Param"))
+    {
         values.push_back ({ child->getStringAttribute ("id"), (float) child->getDoubleAttribute ("value") });
-    applyAll (values);
+        if (values.back().first == Params::ID::masterVolume)
+            oldStyleVolume = values.back().second;
+    }
+    // Presets saved before levels existed kept their level in Volume
+    applyAll (values, xml->hasAttribute ("level") ? (float) xml->getDoubleAttribute ("level") : oldStyleVolume);
     currentName = file.getFileNameWithoutExtension();
     return true;
+}
+
+juce::File PresetManager::userFileFor (const juce::String& rawName)
+{
+    const auto name = juce::File::createLegalFileName (rawName.trim());
+    return name.isEmpty() ? juce::File() : userFolder().getChildFile (name + fileExtension);
 }
 
 bool PresetManager::saveUser (const juce::String& rawName)
@@ -102,7 +139,8 @@ bool PresetManager::saveUser (const juce::String& rawName)
         return false;
 
     juce::XmlElement xml ("DinythPreset");
-    xml.setAttribute ("version", 1);
+    xml.setAttribute ("version", 2);
+    xml.setAttribute ("level", (double) levelDb.load());
     for (auto* param : apvts.processor.getParameters())
         if (auto* p = dynamic_cast<juce::RangedAudioParameter*> (param))
         {
@@ -114,7 +152,7 @@ bool PresetManager::saveUser (const juce::String& rawName)
     const auto folder = userFolder();
     if (! folder.createDirectory())
         return false;
-    if (! xml.writeTo (folder.getChildFile (name + fileExtension)))
+    if (! xml.writeTo (userFileFor (name)))
         return false;
     currentName = name;
     return true;
@@ -272,6 +310,6 @@ void PresetManager::randomise()
     }
 
     batch = nullptr;
-    applyAll (values);
+    applyAll (values, initLevelDb());
     currentName = "Random " + juce::String (random.nextInt ({ 100, 1000 }));
 }

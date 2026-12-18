@@ -58,7 +58,9 @@ public:
 
 private:
     PluginProcessor& processorRef;
-    DinythLookAndFeel lookAndFeel;
+    // One look shared by every open Dinyth window, so closing one never takes it from another
+    juce::SharedResourcePointer<DinythLookAndFeel> lookAndFeel;
+    static int& openWindows();
     MainView view;
 
     JUCE_DECLARE_NON_COPYABLE_WITH_LEAK_DETECTOR (PluginEditor)

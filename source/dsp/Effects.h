@@ -24,6 +24,7 @@ namespace dsp
         float phase1 = 0.0f, phase2 = 0.25f;
         Smoother wet, depthSamples; // the depth glides when the mode changes, so it never clicks
         int lastMode = 0;
+        bool started = false;
     };
 
     // A 6-stage phaser: all-pass filters swept up and down make moving notches (the "swoosh")
@@ -41,7 +42,7 @@ namespace dsp
         float lastOut[2] {};
         float phase = 0.0f;
         Smoother wet, octaves, feedbackAmount; // depth and feedback glide, so moving them never clicks
-        bool firstBlock = true;
+        bool firstBlock = true, fresh = true;
     };
 
     // Tape: a short delay whose length wanders slowly (wow) and quickly (flutter), so the
@@ -63,6 +64,7 @@ namespace dsp
         float randomTarget = 0.0f;
         int randomCountdown = 0;
         int toneClock = 0;
+        bool started = false;
         Smoother wet, depthWow, depthFlutter, ageAmount;
     };
 
@@ -83,6 +85,7 @@ namespace dsp
         Smoother time, wet, inputGain, feedbackAmount, toneKnob, pingPongAmount;
         bool firstBlock = true;
         int samplesSinceOff = 0;  // once the lines have been fed silence for their whole length, they're empty
+        int staleAge = -1;        // switched back on early: sound this old (or older) is from before
         int toneClock = 0;
         float tunedTone = -1.0f;
         // A big jump in delay time (a new note value) crossfades from the old echoes to the new
@@ -142,7 +145,7 @@ namespace dsp
         float lfoPhase = 0.0f;
         int taps[14] {};
         Smoother wet, sizeAmount, preDelaySamples, inputGain, toneKnob;
-        bool firstBlock = true;
+        bool firstBlock = true, everRun = false;
         bool hasTail = false;
         int clearing = -1;   // switched off: emptying the lines one per block (-1 = all empty)
         int toneClock = 0;
@@ -166,21 +169,33 @@ namespace dsp
         // When the beat jumps (the song starts, loops or jumps, or the rate changes) the dip
         // crossfades to its new place instead of snapping
         float lastDuck = 0.0f, duckFrom = 0.0f, duckBlend = 1.0f;
+        bool started = false;
         Smoother gain, depth;
     };
 
-    // A safety limiter: never lets the output go over -0.3 dB
+    // A safety limiter that looks 1.5 ms ahead: it turns the sound down smoothly before a peak
+    // arrives instead of clamping it, so it never clips or crackles. Never lets the output go
+    // over -0.3 dB. Delays the sound by latencySamples() (reported to the host).
     class Limiter
     {
     public:
         void prepare (float sampleRate);
         void reset();
         void process (float* left, float* right, int numSamples);
+        int latencySamples() const { return length - 1; }
         float lowestGain = 1.0f; // how hard it has had to work (read and reset by the processor)
 
     private:
-        float envelope = 0.0f, releaseCoef = 0.999f;
         static constexpr float ceiling = 0.966f;
+        int length = 72;                       // the look-ahead, in samples
+        std::vector<float> delayLeft, delayRight, box; // the sound waits length - 1 samples
+        std::vector<long long> minIndex;       // a running minimum of the needed gain over the look-ahead
+        std::vector<float> minValue;
+        int minHead = 0, minTail = 0;
+        long long counter = 0;
+        int pos = 0, delayPos = 0;
+        double boxSum = 0.0;
+        float gain = 1.0f, releaseCoef = 0.0f;
     };
 
     // The whole rack
@@ -190,6 +205,8 @@ namespace dsp
         void prepare (double sampleRate, int maxBlockSize);
         void reset();
         void process (float* left, float* right, int numSamples, const EngineParams& params, const TempoInfo& tempo);
+
+        int latencySamples() const { return limiter.latencySamples(); }
 
         // The most the limiter turned the sound down since the last call, in dB (0 = never)
         float takeLimiterReductionDb()
@@ -210,5 +227,6 @@ namespace dsp
         Limiter limiter;
         OnePoleHighpass dcBlock[2]; // the drive and the tape can push the wave off-centre
         Smoother volume;
+        bool firstBlock = true;
     };
 }

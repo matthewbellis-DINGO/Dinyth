@@ -9,13 +9,25 @@
 
 //==============================================================================
 // Every allocation in the test program goes through here, so we can count the ones made while
-// the plugin is processing audio (on this thread only)
+// the plugin is processing audio (on this thread only). Not in sanitizer builds: those bring
+// their own malloc and new, and these hooks would fight them.
+#if defined(__SANITIZE_ADDRESS__)
+    #define DINYTH_COUNT_ALLOCATIONS 0
+#elif defined(__has_feature)
+    #if __has_feature(address_sanitizer)
+        #define DINYTH_COUNT_ALLOCATIONS 0
+    #endif
+#endif
+#ifndef DINYTH_COUNT_ALLOCATIONS
+    #define DINYTH_COUNT_ALLOCATIONS 1
+#endif
+
 namespace
 {
     thread_local bool countingHere = false;
     std::atomic<long> allocationsWhileProcessing { 0 };
 
-    void* allocate (std::size_t size)
+    [[maybe_unused]] void* allocate (std::size_t size)
     {
         if (countingHere)
             allocationsWhileProcessing.fetch_add (1, std::memory_order_relaxed);
@@ -25,7 +37,7 @@ namespace
     }
 }
 
-#if defined(__GLIBC__)
+#if DINYTH_COUNT_ALLOCATIONS && defined(__GLIBC__)
 // On Linux, also catch plain malloc/realloc/calloc: JUCE's own buffers (HeapBlock, behind
 // AudioBuffer and MidiBuffer) use those, not operator new
 extern "C" void* __libc_malloc (std::size_t);
@@ -51,12 +63,14 @@ extern "C" void* calloc (std::size_t n, std::size_t size)
 }
 #endif
 
+#if DINYTH_COUNT_ALLOCATIONS
 void* operator new (std::size_t size) { return allocate (size); }
 void* operator new[] (std::size_t size) { return allocate (size); }
 void operator delete (void* p) noexcept { std::free (p); }
 void operator delete[] (void* p) noexcept { std::free (p); }
 void operator delete (void* p, std::size_t) noexcept { std::free (p); }
 void operator delete[] (void* p, std::size_t) noexcept { std::free (p); }
+#endif
 
 namespace
 {
@@ -87,6 +101,8 @@ namespace
 
 TEST_CASE ("The audio thread never allocates memory", "[host][realtime]")
 {
+    if (! DINYTH_COUNT_ALLOCATIONS)
+        SKIP ("Allocation counting is off in sanitizer builds (the normal build checks it)");
     // Every factory preset, the arp with the song playing, knobs and presets changing between
     // blocks, odd block sizes, panic messages: none of it may allocate while processing
     long total = 0;
@@ -326,6 +342,23 @@ TEST_CASE ("The arp behaves when you switch it on, tie notes, or use the LFO del
         CHECK (steadiness (0.6f) < 0.2f);  // a normal gate does leave gaps (so the test can tell)
     }
 
+    SECTION ("A key held from two places (keyboard and a clip) keeps playing until both let go")
+    {
+        for (auto mode : { 0.0f, 1.0f, 2.0f })
+            for (auto arp : { 0.0f, 1.0f })
+            {
+                PluginProcessor plugin;
+                render::setParam (plugin, Params::ID::voiceMode, mode);
+                render::setParam (plugin, Params::ID::arpOn, arp);
+                render::setParam (plugin, Params::ID::aRelease, 0.02f);
+                // Held 0-2.5 s from one place, 0.5-1.0 s from another
+                auto r = render::play (plugin, { { 0.0, 2.5, 57 }, { 0.5, 0.5, 57 } }, 3.0);
+                INFO ("Voice mode " << mode << ", arp " << arp);
+                CHECK (r.audio.getRMSLevel (0, (int) (1.5 * 48000), 24000) > 0.01f); // still sounding after the first let go
+                CHECK (r.audio.getRMSLevel (0, (int) (2.8 * 48000), 9600) < 0.0001f); // and stops after the second
+            }
+    }
+
     SECTION ("The LFO delay keeps fading in while the arp plays")
     {
         PluginProcessor plugin;
@@ -427,5 +460,204 @@ TEST_CASE ("Bar-long LFO cycles follow the time signature", "[host][tempo]")
         INFO ("Bar " << bar);
         CHECK (loudness (start + 2000, start + 30000) > 0.05f);        // on in its first half
         CHECK (loudness (start + 40000, start + 70000) < 0.01f);       // off in its second half
+    }
+}
+
+TEST_CASE ("A preset loads all at once, never half old and half new", "[host][presets]")
+{
+    // Stop the preset load half-way (as the audio thread can while the screen loads a preset)
+    // and run a block there: it must use the old sound or the new one, never a mix
+    PluginProcessor plugin;
+    plugin.setPlayConfigDetails (0, 2, 48000.0, 512);
+    plugin.prepareToPlay (48000.0, 512);
+    juce::AudioBuffer<float> buffer (2, 512);
+    juce::MidiBuffer midi;
+    int from = -1, to = -1;
+    for (int i = 0; i < (int) factoryPresets().size(); ++i)
+    {
+        if (factoryPresets()[(size_t) i].name == "Acid Line")
+            from = i;
+        if (factoryPresets()[(size_t) i].name == "Sunset Strings")
+            to = i;
+    }
+    REQUIRE ((from >= 0 && to >= 0));
+    plugin.presets.loadFactory (from);
+    plugin.processBlock (buffer, midi);
+    const auto before = plugin.getLastParamsForTests();
+    int steps = 0;
+    plugin.presets.onApplyStepForTests = [&] {
+        if (++steps == 20)
+            plugin.processBlock (buffer, midi); // the audio thread runs in the middle of the load
+    };
+    plugin.presets.loadFactory (to);
+    plugin.presets.onApplyStepForTests = nullptr;
+    const auto during = plugin.getLastParamsForTests();
+    plugin.processBlock (buffer, midi);
+    const auto after = plugin.getLastParamsForTests();
+    REQUIRE (steps > 20);
+    const auto same = [] (const EngineParams& a, const EngineParams& b) {
+        return juce::approximatelyEqual (a.cutoff, b.cutoff) && a.octave == b.octave && a.voiceMode == b.voiceMode
+               && juce::approximatelyEqual (a.aAttack, b.aAttack) && juce::approximatelyEqual (a.presetLevelDb, b.presetLevelDb)
+               && a.chorusMode == b.chorusMode && juce::approximatelyEqual (a.resonance, b.resonance);
+    };
+    CHECK ((same (during, before) || same (during, after)));
+    CHECK (! same (before, after));
+}
+
+TEST_CASE ("Notes that have faded to silence free their voice", "[host][sound]")
+{
+    // A pluck (sustain 0) held down, and with the pedal: once silent, the voice is let go
+    for (auto pedal : { false, true })
+    {
+        PluginProcessor plugin;
+        render::setParam (plugin, Params::ID::aSustain, 0.0f);
+        render::setParam (plugin, Params::ID::aDecay, 0.3f);
+        render::Note held { 0.0, 9.0, 60 };
+        auto r = render::play (plugin, { held, { 0.0, 9.0, 64 }, { 0.0, pedal ? 0.2 : 9.0, 67 } }, 6.0, [&] (int block) {
+            juce::ignoreUnused (block);
+        });
+        INFO ("Pedal " << pedal);
+        CHECK (plugin.getActiveVoices() == 0);
+    }
+}
+
+TEST_CASE ("Doing nothing costs next to nothing", "[host][cpu]")
+{
+    // Effects on, a note played and finished; after the tails die away, Dinyth should idle
+    PluginProcessor plugin;
+    for (auto [id, v] : std::vector<std::pair<const char*, float>> {
+             { Params::ID::reverbOn, 1.0f }, { Params::ID::delayOn, 1.0f }, { Params::ID::chorusMode, 1.0f },
+             { Params::ID::phaserOn, 1.0f }, { Params::ID::tapeOn, 1.0f } })
+        render::setParam (plugin, id, v);
+    render::play (plugin, { { 0.0, 0.3, 60 } }, 20.0); // let everything ring out
+    plugin.setPlayConfigDetails (0, 2, 48000.0, 512);
+    juce::AudioBuffer<float> buffer (2, 512);
+    juce::MidiBuffer midi;
+    const auto start = juce::Time::getMillisecondCounterHiRes();
+    for (int b = 0; b < 48000 * 20 / 512; ++b) // 20 s of silence
+    {
+        buffer.clear();
+        plugin.processBlock (buffer, midi);
+    }
+    const auto share = (juce::Time::getMillisecondCounterHiRes() - start) / 1000.0 / 20.0 * 100.0;
+    std::printf ("[host] idle with every effect on: %.3f%% of one core\n", share);
+    CHECK (share < 0.1);
+
+    // And it wakes up straight away for the next note
+    midi.addEvent (juce::MidiMessage::noteOn (1, 60, 0.8f), 0);
+    buffer.clear();
+    plugin.processBlock (buffer, midi);
+    CHECK (buffer.getMagnitude (0, 0, 512) > 0.001f);
+}
+
+TEST_CASE ("Switching the delay back on doesn't bring back old echoes", "[host][sound]")
+{
+    PluginProcessor plugin;
+    render::setParam (plugin, Params::ID::delayOn, 1.0f);
+    render::setParam (plugin, Params::ID::delayFeedback, 0.8f);
+    render::setParam (plugin, Params::ID::delayTime, 7.0f); // 1/2 note: 1 s at 120 BPM
+    render::setParam (plugin, Params::ID::aRelease, 0.02f);
+    // A short note, delay off at 0.4 s, back on at 0.7 s; old echoes would come back after that
+    auto r = render::play (plugin, { { 0.0, 0.1, 60, 1.0f } }, 3.0, [&] (int block) {
+        if (block == (int) (0.4 * 48000 / 512))
+            render::setParam (plugin, Params::ID::delayOn, 0.0f);
+        if (block == (int) (0.7 * 48000 / 512))
+            render::setParam (plugin, Params::ID::delayOn, 1.0f);
+    });
+    CHECK (r.audio.getMagnitude (0, (int) (0.9 * 48000), (int) (2.0 * 48000)) < 0.0005f);
+}
+
+TEST_CASE ("Chaos: random playing, knobs and host behaviour never break it", "[host][chaos]")
+{
+    // Random velocities, overlaps, the same note from two places, pedal, bend, mod wheel, panic
+    // messages; random knob moves and presets; random block sizes; the song playing, stopping,
+    // looping, jumping and starting before bar 1. Judged on: finite, no allocation, no runaway
+    // level, and silence (no stuck notes) at the end.
+    juce::Random random (20261218);
+    for (int run = 0; run < 6; ++run)
+    {
+        PluginProcessor plugin;
+        render::SongPlayHead song;
+        plugin.setPlayHead (&song);
+        plugin.setPlayConfigDetails (0, 2, run % 2 == 0 ? 48000.0 : 44100.0, 1024);
+        plugin.prepareToPlay (run % 2 == 0 ? 48000.0 : 44100.0, 1024);
+        const auto rate = run % 2 == 0 ? 48000.0 : 44100.0;
+        juce::AudioBuffer<float> buffer (2, 1024);
+        juce::MidiBuffer midi;
+        midi.ensureSize (8192);
+        std::vector<juce::RangedAudioParameter*> knobs;
+        for (auto* p : plugin.getParameters())
+            if (auto* ranged = dynamic_cast<juce::RangedAudioParameter*> (p))
+                if (ranged->getParameterID() != Params::ID::masterVolume)
+                    knobs.push_back (ranged);
+
+        bool finite = true;
+        long allocations = 0;
+        float squash = 0.0f;
+        double ppq = -4.0;
+        for (int block = 0; block < 1500; ++block)
+        {
+            const auto length = 1 + random.nextInt (1024);
+            buffer.setSize (2, length, false, false, true);
+            buffer.clear();
+            midi.clear();
+            for (int e = 0; e < random.nextInt (4); ++e)
+            {
+                const auto at = random.nextInt (length);
+                const auto note = 40 + random.nextInt (30);
+                switch (random.nextInt (10))
+                {
+                    case 0: case 1: case 2: midi.addEvent (juce::MidiMessage::noteOn (1 + random.nextInt (2), note, (juce::uint8) (1 + random.nextInt (127))), at); break;
+                    case 3: case 4: midi.addEvent (juce::MidiMessage::noteOff (1, note), at); break;
+                    case 5: midi.addEvent (juce::MidiMessage::controllerEvent (1, 64, random.nextBool() ? 127 : 0), at); break;
+                    case 6: midi.addEvent (juce::MidiMessage::pitchWheel (1, random.nextInt (16384)), at); break;
+                    case 7: midi.addEvent (juce::MidiMessage::controllerEvent (1, 1, random.nextInt (128)), at); break;
+                    case 8: if (random.nextInt (20) == 0) midi.addEvent (juce::MidiMessage::allNotesOff (1), at); break;
+                    default: break;
+                }
+            }
+            if (random.nextInt (8) == 0) // a knob moves (on the "message thread", between blocks)
+                knobs[(size_t) random.nextInt ((int) knobs.size())]->setValueNotifyingHost (random.nextFloat());
+            if (random.nextInt (300) == 0)
+                plugin.presets.loadFactory (random.nextInt ((int) factoryPresets().size()));
+            if (random.nextInt (200) == 0)
+                song.playing = ! song.playing;
+            if (random.nextInt (150) == 0)
+                ppq = random.nextInt (3) == 0 ? -2.0 : random.nextFloat() * 64.0; // a jump or loop
+            if (random.nextInt (100) == 0)
+                song.bpm = 60.0 + random.nextFloat() * 140.0;
+            song.ppq = ppq;
+
+            const auto before = allocationsWhileProcessing.load();
+            processCounting (plugin, buffer, midi);
+            allocations += allocationsWhileProcessing.load() - before;
+            if (song.playing)
+                ppq += length / rate * song.bpm / 60.0;
+            for (int i = 0; i < length; ++i)
+                finite = finite && std::isfinite (buffer.getSample (0, i)) && std::isfinite (buffer.getSample (1, i));
+            squash = std::max (squash, plugin.takeLimiterReductionDb());
+        }
+
+        // Panic, wait, and everything must be silent
+        midi.clear();
+        midi.addEvent (juce::MidiMessage::allNotesOff (1), 0);
+        midi.addEvent (juce::MidiMessage::controllerEvent (1, 64, 0), 0);
+        render::setParam (plugin, Params::ID::arpHold, 0.0f);
+        float tail = 0.0f;
+        for (int block = 0; block < (int) (60.0 * rate / 1024); ++block)
+        {
+            buffer.setSize (2, 1024, false, false, true);
+            buffer.clear();
+            plugin.processBlock (buffer, midi);
+            midi.clear();
+            if (block > (int) (55.0 * rate / 1024))
+                tail = std::max (tail, buffer.getMagnitude (0, 0, 1024));
+        }
+        INFO ("Run " << run);
+        CHECK (finite);
+        CHECK (allocations == 0);
+        CHECK (squash < 12.0f); // random settings can be loud, but never a runaway (that's 30 dB+)
+        CHECK (plugin.getActiveVoices() == 0);
+        CHECK (tail < 0.0001f);
     }
 }

@@ -41,6 +41,7 @@ namespace dsp
         float copyGainCoef = 0.0f;            // how fast stack copies fade in and out (per sample)
         float modeFadeStep = 0.0f;            // how fast a filter type switch crossfades (per sample)
         float wanderCoef = 0.0f;              // how fast the analogue wander moves (per sample)
+        float velocityCoef = 0.0f;            // how fast a new velocity takes over on a sounding voice
         float fastReleaseCoef = 0.0f;         // for All Sound Off: a quick fade instead of a hard cut
         float glideCoef = 0.0f;               // 0 = jump straight to the new note
         const float* lfo = nullptr;           // per sample, -1 to 1
@@ -56,7 +57,7 @@ namespace dsp
         void prepare (int index);
 
         // Starts (or restarts) a note. retrigger: restart the envelopes. glideFrom: where the pitch starts.
-        void start (int note, float velocity, float glideFrom, bool retrigger, bool resetPhase, int stack);
+        void start (int note, float velocity, float glideFrom, bool retrigger, bool resetPhase, int stack, bool poly = false);
         // Moves a held note to a new pitch without restarting it (legato)
         void slideTo (int note, float velocity);
         void release();
@@ -74,6 +75,7 @@ namespace dsp
         bool keyDown = false;    // the key is still held
         bool sustained = false;  // let go, but held by the sustain pedal
         uint64_t startedAt = 0;  // for stealing the oldest note
+        int keyCount = 0;        // the same key held from two places (keyboard + clip) counts twice
 
     private:
         static float fastTan (float x);
@@ -88,6 +90,9 @@ namespace dsp
         Random noiseSource; // separate, so the noise never changes the other random choices
 
         float velocity = 1.0f;
+        // Velocity glides over 3 ms when a sounding voice is retriggered at a new velocity
+        // (mono, a repeated note, a steal), so the level and brightness never jump
+        float velocityCurve = 1.0f, velocityNow = 1.0f;
         float pitch = 60.0f, targetPitch = 60.0f;
         float driftPitch = 0.0f, driftCutoff = 0.0f;
         float copyDrift[4] {};
@@ -125,6 +130,9 @@ namespace dsp
                       const EngineParams& params, const TempoInfo& tempo);
 
         int activeVoiceCount() const;
+        int latencySamples() const { return oversampler != nullptr ? (int) std::lround (oversampler->getLatencyInSamples()) : 0; }
+        // After the processor skipped silent blocks: smoothed knobs jump to where they are now
+        void wakeUp() { firstChunk = firstSlice = true; }
         float lfoFade() const { return lfo.fade; } // how far the LFO's delayed fade-in has got (0 to 1)
 
     private:
@@ -147,6 +155,7 @@ namespace dsp
         uint64_t noteCounter = 0;
         std::vector<int> heldNotes;      // keys down, oldest first (mono and legato)
         std::vector<float> heldVelocities;
+        std::vector<int> heldCounts;     // how many sources hold each of those keys
         float lastPitch = -1.0f;
         int lastVoiceMode = 0;
         bool sustainPedal = false;

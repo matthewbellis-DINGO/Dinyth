@@ -1,0 +1,254 @@
+#include "helpers/render_helpers.h"
+#include <catch2/catch_test_macros.hpp>
+#include <cstdio>
+
+// Levels and timing the host relies on: preset loudness, headroom for full chords, the Volume
+// knob staying yours, reported latency and tail length, and reference numbers for every preset
+// so an accidental change in the sound shows up.
+
+namespace
+{
+    constexpr double targetLoudness = -21.5; // dB, the loudest 300 ms of the test phrase
+
+    // The loudest 300 ms (mean square over both channels), in dB
+    double loudest300ms (const juce::AudioBuffer<float>& audio, double rate)
+    {
+        const auto window = (int) (0.3 * rate);
+        const auto n = audio.getNumSamples();
+        std::vector<double> power ((size_t) n);
+        for (int i = 0; i < n; ++i)
+        {
+            const double l = audio.getSample (0, i), r = audio.getSample (1, i);
+            power[(size_t) i] = 0.5 * (l * l + r * r);
+        }
+        double sum = 0.0, best = 0.0;
+        for (int i = 0; i < n; ++i)
+        {
+            sum += power[(size_t) i];
+            if (i >= window)
+                sum -= power[(size_t) (i - window)];
+            if (i >= window - 1)
+                best = std::max (best, sum / window);
+        }
+        return 10.0 * std::log10 (best + 1.0e-30);
+    }
+
+    double peakDb (const juce::AudioBuffer<float>& audio)
+    {
+        return 20.0 * std::log10 (std::max (audio.getMagnitude (0, 0, audio.getNumSamples()), audio.getMagnitude (1, 0, audio.getNumSamples())) + 1.0e-30);
+    }
+
+    double centroid (const juce::AudioBuffer<float>& audio, double rate)
+    {
+        // Brightness from the average spectrum of 4096-sample frames
+        constexpr int order = 12, size = 1 << order;
+        juce::dsp::FFT fft (order);
+        juce::dsp::WindowingFunction<float> window ((size_t) size, juce::dsp::WindowingFunction<float>::hann, false);
+        std::vector<float> frame ((size_t) size * 2);
+        std::vector<double> power ((size_t) size / 2, 0.0);
+        for (int start = 0; start + size <= audio.getNumSamples(); start += size / 2)
+        {
+            for (int i = 0; i < size; ++i)
+                frame[(size_t) i] = 0.5f * (audio.getSample (0, start + i) + audio.getSample (1, start + i));
+            std::fill (frame.begin() + size, frame.end(), 0.0f);
+            window.multiplyWithWindowingTable (frame.data(), (size_t) size);
+            fft.performFrequencyOnlyForwardTransform (frame.data());
+            for (int k = 0; k < size / 2; ++k)
+                power[(size_t) k] += (double) frame[(size_t) k] * frame[(size_t) k];
+        }
+        double sum = 0.0, weighted = 0.0;
+        for (int k = 1; k < size / 2 && k * rate / size < 16000.0; ++k)
+        {
+            sum += power[(size_t) k];
+            weighted += power[(size_t) k] * k * rate / size;
+        }
+        return sum > 0.0 ? weighted / sum : 0.0;
+    }
+
+    struct Measure
+    {
+        double loudness, peak, brightness, squash;
+    };
+
+    Measure measurePreset (int index)
+    {
+        PluginProcessor plugin;
+        plugin.presets.loadFactory (index);
+        plugin.takeLimiterReductionDb();
+        auto r = render::play (plugin, render::phrase(), 6.0);
+        return { loudest300ms (r.audio, render::sampleRate), peakDb (r.audio), centroid (r.audio, render::sampleRate),
+                 plugin.takeLimiterReductionDb() };
+    }
+
+    juce::File referenceFile()
+    {
+        return juce::File (__FILE__).getSiblingFile ("reference").getChildFile ("presets.csv");
+    }
+}
+
+TEST_CASE ("Every preset sits at the same loudness", "[levels][presets]")
+{
+    double lowest = 200.0, highest = -200.0;
+    juce::String quietest, loudest;
+    for (int i = 0; i < (int) factoryPresets().size(); ++i)
+    {
+        const auto m = measurePreset (i);
+        const auto& name = factoryPresets()[(size_t) i].name;
+        if (juce::SystemStats::getEnvironmentVariable ("DINYTH_VERBOSE", {}).isNotEmpty())
+            std::printf ("    loudness %s|%.3f\n", name.toRawUTF8(), m.loudness);
+        INFO (name << ": " << m.loudness << " dB");
+        CHECK (std::abs (m.loudness - targetLoudness) <= 1.0);
+        CHECK (m.squash < 0.1f);
+        if (m.loudness < lowest)
+        {
+            lowest = m.loudness;
+            quietest = name;
+        }
+        if (m.loudness > highest)
+        {
+            highest = m.loudness;
+            loudest = name;
+        }
+    }
+    std::printf ("[levels] presets from %.1f dB (%s) to %.1f dB (%s), target %.1f\n", lowest, quietest.toRawUTF8(),
+                 highest, loudest.toRawUTF8(), targetLoudness);
+}
+
+TEST_CASE ("A full 8-note chord at full velocity never needs the limiter", "[levels][presets]")
+{
+    float worst = 0.0f;
+    juce::String where;
+    for (int i = 0; i < (int) factoryPresets().size(); ++i)
+    {
+        PluginProcessor plugin;
+        plugin.presets.loadFactory (i);
+        plugin.takeLimiterReductionDb();
+        std::vector<render::Note> chord;
+        for (int n = 0; n < 8; ++n)
+            chord.push_back ({ 0.0, 2.0, 48 + n * 3, 1.0f });
+        render::play (plugin, chord, 3.5);
+        const auto squash = plugin.takeLimiterReductionDb();
+        if (juce::SystemStats::getEnvironmentVariable ("DINYTH_VERBOSE", {}).isNotEmpty())
+            std::printf ("    chord %s|%.3f\n", factoryPresets()[(size_t) i].name.toRawUTF8(), squash);
+        INFO (factoryPresets()[(size_t) i].name);
+        CHECK (squash < 0.5f);
+        if (squash > worst)
+        {
+            worst = squash;
+            where = factoryPresets()[(size_t) i].name;
+        }
+    }
+    std::printf ("[levels] 8-note full-velocity chords: the limiter worked %.2f dB at most (%s)\n", worst, where.toRawUTF8());
+}
+
+TEST_CASE ("Changing preset never moves your Volume knob", "[levels][presets]")
+{
+    PluginProcessor plugin;
+    render::setParam (plugin, Params::ID::masterVolume, -7.0f);
+    for (int i = 0; i < (int) factoryPresets().size(); ++i)
+    {
+        plugin.presets.loadFactory (i);
+        auto* volume = plugin.apvts.getParameter (Params::ID::masterVolume);
+        INFO (factoryPresets()[(size_t) i].name);
+        CHECK (std::abs (volume->convertFrom0to1 (volume->getValue()) + 7.0f) < 0.01f);
+    }
+    plugin.presets.randomise();
+    auto* volume = plugin.apvts.getParameter (Params::ID::masterVolume);
+    CHECK (std::abs (volume->convertFrom0to1 (volume->getValue()) + 7.0f) < 0.01f);
+}
+
+TEST_CASE ("The latency Dinyth reports is the delay you actually get", "[levels][tempo]")
+{
+    for (auto rate : { 44100.0, 48000.0, 96000.0 })
+    {
+        PluginProcessor plugin;
+        render::setParam (plugin, Params::ID::aAttack, 0.001f);
+        render::setParam (plugin, Params::ID::cutoff, 20000.0f);
+        plugin.setPlayConfigDetails (0, 2, rate, 512);
+        plugin.prepareToPlay (rate, 512);
+        juce::AudioBuffer<float> buffer (2, 512);
+        int onset = -1;
+        for (int b = 0; b < 4 && onset < 0; ++b)
+        {
+            buffer.clear();
+            juce::MidiBuffer midi;
+            if (b == 0)
+                midi.addEvent (juce::MidiMessage::noteOn (1, 60, 1.0f), 100);
+            plugin.processBlock (buffer, midi);
+            for (int i = 0; i < 512 && onset < 0; ++i)
+                if (std::abs (buffer.getSample (0, i)) > 0.001f)
+                    onset = b * 512 + i;
+        }
+        INFO (rate << " Hz: sound starts at sample " << onset << ", reported latency " << plugin.getLatencySamples());
+        REQUIRE (onset > 0);
+        // The 1 ms attack takes a few samples to reach the threshold
+        CHECK (std::abs (onset - 100 - plugin.getLatencySamples()) <= 4);
+    }
+}
+
+TEST_CASE ("The reported tail covers what really rings on", "[levels]")
+{
+    // Long delay and reverb: after the note, the sound must be gone within the tail it reports
+    for (auto [feedback, size] : std::vector<std::pair<float, float>> { { 0.3f, 0.3f }, { 0.7f, 0.9f }, { 0.9f, 1.0f } })
+    {
+        PluginProcessor plugin;
+        for (auto [id, v] : std::vector<std::pair<const char*, float>> {
+                 { Params::ID::delayOn, 1.0f }, { Params::ID::delayFeedback, feedback }, { Params::ID::delayTime, 7.0f },
+                 { Params::ID::reverbOn, 1.0f }, { Params::ID::reverbSize, size }, { Params::ID::aRelease, 0.05f } })
+            render::setParam (plugin, id, v);
+        const auto tail = plugin.getTailLengthSeconds();
+        auto r = render::play (plugin, { { 0.0, 0.2, 60, 1.0f } }, 0.3 + std::min (tail, 30.0) + 1.0);
+        // Find the last moment the sound is above -80 dB
+        int last = 0;
+        for (int i = 0; i < r.audio.getNumSamples(); ++i)
+            if (std::abs (r.audio.getSample (0, i)) > 1.0e-4f)
+                last = i;
+        const auto rings = last / render::sampleRate - 0.2;
+        INFO ("Feedback " << feedback << ", size " << size << ": rings " << rings << " s, reports " << tail << " s");
+        CHECK (rings <= tail);
+    }
+}
+
+TEST_CASE ("Every preset still sounds like its reference", "[levels][presets][reference]")
+{
+    // The numbers each preset made when it was last checked by ear. An intended change to the
+    // sound updates them (DINYTH_UPDATE_REFERENCE=1), in a commit that says REFERENCE CHANGE.
+    const auto file = referenceFile();
+    const auto update = juce::SystemStats::getEnvironmentVariable ("DINYTH_UPDATE_REFERENCE", {}).isNotEmpty();
+    juce::StringArray lines;
+    if (! update)
+    {
+        REQUIRE (file.existsAsFile());
+        lines.addLines (file.loadFileAsString());
+    }
+    juce::String written = "name,loudness_db,peak_db,brightness_hz,limiter_db\n";
+    for (int i = 0; i < (int) factoryPresets().size(); ++i)
+    {
+        const auto& name = factoryPresets()[(size_t) i].name;
+        const auto m = measurePreset (i);
+        written << name << "," << juce::String (m.loudness, 2) << "," << juce::String (m.peak, 2) << ","
+                << juce::String (m.brightness, 0) << "," << juce::String (m.squash, 2) << "\n";
+        if (update)
+            continue;
+        INFO (name);
+        bool found = false;
+        for (auto& line : lines)
+        {
+            auto cells = juce::StringArray::fromTokens (line, ",", "");
+            if (cells.size() >= 5 && cells[0] == name)
+            {
+                found = true;
+                CHECK (std::abs (m.loudness - cells[1].getDoubleValue()) < 0.3);
+                CHECK (std::abs (m.peak - cells[2].getDoubleValue()) < 0.5);
+                CHECK (std::abs (m.brightness / cells[3].getDoubleValue() - 1.0) < 0.03);
+            }
+        }
+        CHECK (found);
+    }
+    if (update)
+    {
+        file.getParentDirectory().createDirectory();
+        REQUIRE (file.replaceWithText (written));
+        std::printf ("[levels] reference numbers written to %s\n", file.getFullPathName().toRawUTF8());
+    }
+}

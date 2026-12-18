@@ -1,0 +1,76 @@
+name: Sanitizers
+
+# The whole test suite on Linux with AddressSanitizer and UndefinedBehaviorSanitizer: catches
+# reads past the end of a buffer, use after free, overflow and other undefined behaviour that a
+# normal build can get away with until the day it crashes in someone's DAW.
+# (The allocation counter is off here: the sanitizers bring their own malloc. The Windows
+# build checks it. CPU timing tests are skipped: sanitizers make everything slower.)
+
+on:
+  workflow_dispatch:
+  push:
+  pull_request:
+
+concurrency:
+  group: sanitizers-${{ github.ref }}
+  cancel-in-progress: true
+
+defaults:
+  run:
+    shell: bash
+
+jobs:
+  sanitizers:
+    if: github.event_name != 'pull_request' || github.event.pull_request.head.repo.full_name != github.event.pull_request.base.repo.full_name
+    name: Linux ASan + UBSan
+    runs-on: ubuntu-24.04
+    timeout-minutes: 90
+    env:
+      ASAN_OPTIONS: detect_leaks=0:abort_on_error=1:strict_string_checks=1:detect_stack_use_after_return=1
+      UBSAN_OPTIONS: print_stacktrace=1:halt_on_error=1
+    steps:
+      - name: Install JUCE's Linux deps
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y ninja-build libasound2-dev libx11-dev libxi-dev libxinerama-dev libxext-dev \
+            libxcursor-dev libxrandr-dev libxrender-dev libxcomposite-dev libfreetype6-dev libfontconfig1-dev \
+            libglu1-mesa-dev mesa-common-dev
+
+      - name: Checkout code
+        uses: actions/checkout@v7
+        with:
+          submodules: recursive
+
+      - name: Cache the build
+        uses: mozilla-actions/sccache-action@v0.0.11
+
+      - name: Configure
+        env:
+          SCCACHE_GHA_ENABLED: true
+        run: |
+          FLAGS="-fsanitize=address,undefined -fno-sanitize-recover=undefined -fno-omit-frame-pointer"
+          cmake -B Builds -G Ninja -DCMAKE_BUILD_TYPE=RelWithDebInfo \
+            -DCMAKE_C_COMPILER_LAUNCHER=sccache -DCMAKE_CXX_COMPILER_LAUNCHER=sccache \
+            -DCMAKE_C_FLAGS="$FLAGS" -DCMAKE_CXX_FLAGS="$FLAGS" \
+            -DCMAKE_EXE_LINKER_FLAGS="-fsanitize=address,undefined" \
+            -DCMAKE_SHARED_LINKER_FLAGS="-fsanitize=address,undefined" \
+            -DCMAKE_MODULE_LINKER_FLAGS="-fsanitize=address,undefined" . 2>&1 | tee configure.log
+
+      - name: Build the tests
+        env:
+          SCCACHE_GHA_ENABLED: true
+        run: cmake --build Builds --target Tests 2>&1 | tee build.log
+
+      - name: Run every test (except CPU timing)
+        working-directory: Builds
+        run: ./Tests "~[cpu]" 2>&1 | tee ../test.log
+
+      - name: Show errors
+        if: failure()
+        run: |
+          for f in configure.log build.log test.log; do
+            [ -f "$f" ] || continue
+            grep -E "error|ERROR|FAILED|runtime error|AddressSanitizer|SUMMARY" "$f" | head -40 | while IFS= read -r line; do
+              echo "::error title=$f::$line"
+            done
+          done

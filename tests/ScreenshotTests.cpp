@@ -59,3 +59,19 @@ TEST_CASE ("Pages draw with a preset loaded", "[editor]")
     plugin.editorBeingDeleted (editor);
     delete editor;
 }
+
+TEST_CASE ("Two Dinyth windows open at once both keep their look", "[editor]")
+{
+    // Waveform can show two instances; closing one mustn't take the other's look (menus and
+    // pop-ups use the default look) with it
+    PluginProcessor a, b;
+    auto* editorA = a.createEditorAndMakeActive();
+    auto* editorB = b.createEditorAndMakeActive();
+    a.editorBeingDeleted (editorA);
+    delete editorA;
+    CHECK (dynamic_cast<DinythLookAndFeel*> (&juce::LookAndFeel::getDefaultLookAndFeel()) != nullptr);
+    auto image = editorB->createComponentSnapshot (editorB->getLocalBounds(), true, 1.0f);
+    CHECK (image.isValid());
+    b.editorBeingDeleted (editorB);
+    delete editorB;
+}

@@ -67,6 +67,8 @@ public:
 
     // Fills `p` from the settings (public so the tests can use it)
     void readParams (EngineParams& p) const;
+    // The settings the last block used (for tests)
+    const EngineParams& getLastParamsForTests() const { return params; }
 
 private:
     struct RawParams;
@@ -75,7 +77,9 @@ private:
     dsp::SynthEngine engine;
     dsp::Arpeggiator arp;
     dsp::FxChain fx;
-    EngineParams params;
+    EngineParams params, fresh;
+    int quietSamples = 0;   // how long the output has been silent with nothing playing
+    bool sleeping = false;
     juce::AudioBuffer<float> work;
     juce::MidiBuffer pendingMidi; // notes that came in a block with no samples, played at the start of the next
     juce::MidiBuffer incoming;    // this block's MIDI: pending + host + on-screen keyboard (ours, never the host's)

@@ -68,6 +68,7 @@ struct EngineParams
     // Macros and master
     float macroTone = 0.0f, macroMotion = 0.0f, macroSpace = 0.0f, macroCharacter = 0.0f;
     float masterVolumeDb = 0.0f;
+    float presetLevelDb = 0.0f; // not a knob: the preset's own level, so presets match in loudness
 };
 
 // What the song is doing right now (from the DAW), used by everything that syncs to tempo

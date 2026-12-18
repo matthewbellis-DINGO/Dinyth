@@ -431,11 +431,13 @@ TEST_CASE ("Synced LFO lands on the beat at every tempo and sample rate", "[temp
                 }
                 const auto top = *std::max_element (env.begin(), env.end());
                 const auto beatSamples = 60.0 / bpm * rate;
+                // The host shifts the output back by the latency Dinyth reports (the limiter's look-ahead)
+                const auto latency = plugin.getLatencySamples();
                 const auto where = juce::String (rate) + " Hz, " + juce::String (bpm) + " BPM, block " + juce::String (block);
                 int found = 0;
                 for (int b = 1; b < 6; ++b)
                 {
-                    const auto expected = b * beatSamples;
+                    const auto expected = b * beatSamples + latency;
                     // The first time it rises past half way near this beat
                     for (auto i = (int) (expected - beatSamples * 0.25); i < (int) (expected + beatSamples * 0.25); ++i)
                         if (env[(size_t) i - 1] < top * 0.5f && env[(size_t) i] >= top * 0.5f)
@@ -482,22 +484,24 @@ TEST_CASE ("Delay echoes land on the note value at every tempo", "[tempo]")
                 tempo.isPlaying = true;
 
                 const auto delaySamples = Params::delayTimeBeats (division) * 60.0 / bpm * rate;
-                const auto total = (int) (delaySamples + rate * 0.2);
+                const auto total = (int) (delaySamples + rate * 0.25);
                 std::vector<float> l ((size_t) total, 0.0f), r ((size_t) total, 0.0f);
                 l[100] = r[100] = 0.5f;
                 for (int start = 0; start < total; start += 512)
                     fx.process (l.data() + start, r.data() + start, std::min (512, total - start), p, tempo);
 
-                // The echo is the biggest thing after the original click
+                // The echo is the biggest thing after the original click (both come out later by the
+                // limiter's look-ahead, which the host makes up for)
+                const auto clickAt = 100 + fx.latencySamples();
                 int peakAt = 0;
                 float peak = 0.0f;
-                for (int i = 200; i < total; ++i)
+                for (int i = clickAt + 100; i < total; ++i)
                     if (std::abs (l[(size_t) i]) > peak)
                     {
                         peak = std::abs (l[(size_t) i]);
                         peakAt = i;
                     }
-                const auto error = std::abs ((double) (peakAt - 100) - delaySamples);
+                const auto error = std::abs ((double) (peakAt - clickAt) - delaySamples);
                 worst.update (error, juce::String (rate) + " Hz, " + juce::String (bpm) + " BPM, " + Params::delayTimeChoices[division]);
                 ++checks;
             }
@@ -561,7 +565,9 @@ TEST_CASE ("The whole synth stays in time with the arp at different tempos", "[t
             for (auto [id, v] : std::vector<std::pair<const char*, float>> {
                      { Params::ID::arpOn, 1.0f }, { Params::ID::arpGate, 0.3f }, { Params::ID::aAttack, 0.001f },
                      { Params::ID::aDecay, 0.05f }, { Params::ID::aSustain, 0.0f }, { Params::ID::aRelease, 0.01f },
-                     { Params::ID::cutoff, 18000.0f }, { Params::ID::vintage, 0.0f } })
+                     { Params::ID::cutoff, 18000.0f }, { Params::ID::vintage, 0.0f },
+                     // A square: it's full size wherever a note's wave starts (Poly notes start anywhere)
+                     { Params::ID::sawLevel, 0.0f }, { Params::ID::pulseLevel, 1.0f }, { Params::ID::pulseWidth, 0.0f } })
                 render::setParam (plugin, id, v);
             render::SongPlayHead song;
             song.bpm = bpm;
@@ -591,7 +597,7 @@ TEST_CASE ("The whole synth stays in time with the arp at different tempos", "[t
             for (int s = 0; s < 30; ++s)
             {
                 // The chord came 10 samples after beat 1, close enough to play straight away
-                const auto expected = s == 0 ? 10.0 : s * stepSamples;
+                const auto expected = (s == 0 ? 10.0 : s * stepSamples) + plugin.getLatencySamples();
                 for (auto i = std::max (0, (int) (expected - stepSamples * 0.3)); i < (int) (expected + stepSamples * 0.3); ++i)
                     if (out[(size_t) i] > 0.02f)
                     {
@@ -703,4 +709,32 @@ TEST_CASE ("The whole synth carries on cleanly through loops", "[tempo]")
             CHECK (steepest (at - 0.01 * rate, at + 0.05 * rate) <= everywhere * 1.5f);
         }
     }
+}
+
+TEST_CASE ("The pump stays sane before bar 1 (a count-in)", "[tempo]")
+{
+    // Waveform can play from before the song's start, where the song position is negative
+    PluginProcessor plugin;
+    render::setParam (plugin, Params::ID::pumpOn, 1.0f);
+    render::setParam (plugin, Params::ID::pumpAmount, 1.0f);
+    render::SongPlayHead song;
+    plugin.takeLimiterReductionDb();
+    plugin.setPlayHead (&song);
+    plugin.setPlayConfigDetails (0, 2, 48000.0, 512);
+    plugin.prepareToPlay (48000.0, 512);
+    juce::AudioBuffer<float> buffer (2, 512);
+    float most = 0.0f;
+    for (int b = 0; b < 400; ++b)
+    {
+        buffer.clear();
+        juce::MidiBuffer midi;
+        if (b == 0)
+            midi.addEvent (juce::MidiMessage::noteOn (1, 60, 0.8f), 0);
+        song.ppq = -8.0 + b * 512.0 / 48000.0 * song.bpm / 60.0; // two bars of count-in
+        plugin.processBlock (buffer, midi);
+        most = std::max (most, buffer.getMagnitude (0, 0, 512));
+    }
+    // The pump only ever turns the sound down
+    CHECK (plugin.takeLimiterReductionDb() < 0.1f);
+    CHECK (most < 0.5f);
 }

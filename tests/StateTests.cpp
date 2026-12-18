@@ -43,12 +43,17 @@ TEST_CASE ("The sound and the preset name survive saving and reopening", "[state
 
 TEST_CASE ("A saved user preset loads back exactly", "[state][presets]")
 {
+    // Into a scratch folder, never the real Documents\Dinyth\Presets
+    const auto scratch = juce::File::getSpecialLocation (juce::File::tempDirectory).getChildFile ("DinythTestPresets");
+    scratch.deleteRecursively();
+    PresetManager::setUserFolderForTests (scratch);
     PluginProcessor plugin;
     plugin.presets.randomise();
     std::map<juce::String, float> before;
     for (auto* param : plugin.getParameters())
         if (auto* p = dynamic_cast<juce::RangedAudioParameter*> (param))
             before[p->getParameterID()] = p->getValue();
+    const auto levelBefore = plugin.presets.getLevelDb();
     REQUIRE (plugin.presets.saveUser ("Dinyth Test Preset"));
 
     plugin.presets.loadInit();
@@ -60,7 +65,21 @@ TEST_CASE ("A saved user preset loads back exactly", "[state][presets]")
             INFO ("Setting: " << p->getParameterID());
             CHECK (std::abs (p->getValue() - before[p->getParameterID()]) < 0.0001f);
         }
-    file.deleteFile();
+    CHECK (std::abs (plugin.presets.getLevelDb() - levelBefore) < 0.001f); // the preset's own level comes back too
+    scratch.deleteRecursively();
+    PresetManager::setUserFolderForTests ({});
+}
+
+TEST_CASE ("The preset's level survives saving and reopening the project", "[state][presets]")
+{
+    PluginProcessor plugin;
+    plugin.presets.loadFactory (5);
+    const auto level = plugin.presets.getLevelDb();
+    juce::MemoryBlock data;
+    plugin.getStateInformation (data);
+    PluginProcessor reopened;
+    reopened.setStateInformation (data.getData(), (int) data.getSize());
+    CHECK (std::abs (reopened.presets.getLevelDb() - level) < 0.001f);
 }
 
 TEST_CASE ("Bad saved data is ignored", "[state]")

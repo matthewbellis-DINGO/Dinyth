@@ -30,11 +30,13 @@ namespace dsp
         {
             int note;
             float velocity;
+            int count = 1; // held from more than one place (keyboard + clip) counts more than once
         };
 
         void handleNoteOn (int note, float velocity, bool hold, bool playing, double beat, double stepBeats, double lateBeats, float swing);
         void startRunning (bool hostPlaying, double beat, double stepBeats, double lateBeats, float swing);
         void addPhysical (int note, float velocity);
+        bool releasePhysical (int note); // true when no source holds it any more
         void handleNoteOff (int note, int sample, bool hold);
         void stopAll (int sample);
         void advanceTo (int target, double startBeat, double beatsPerSample, const EngineParams& params);

@@ -17,12 +17,17 @@ namespace dsp
         wanderTime = (float) (random.next() % 600) / 3000.0f;
     }
 
-    void Voice::start (int newNote, float newVelocity, float glideFrom, bool retrigger, bool resetPhase, int stack)
+    void Voice::start (int newNote, float newVelocity, float glideFrom, bool retrigger, bool resetPhase, int stack, bool poly)
     {
         const auto wasActive = isActive();
         fastFade = false;
         note = newNote;
         velocity = newVelocity;
+        if (! wasActive)
+        {
+            velocityNow = newVelocity; // a fresh note starts at its own velocity
+            velocityCurve = std::pow (newVelocity, 1.3f);
+        }
         targetPitch = (float) newNote;
         pitch = glideFrom >= 0.0f ? glideFrom : targetPitch;
         keyDown = true;
@@ -42,10 +47,12 @@ namespace dsp
 
         if (resetPhase)
         {
-            // One oscillator starts at the same point every time (punchy); a stack starts
+            // Mono: one oscillator starts at the same point every time (punchy). Poly: each note
+            // starts at a random point, like a Juno's free-running DCOs, so a chord played at
+            // once doesn't line its waves up into one big spike. A stack always starts
             // scattered, so its copies don't line up and cancel each other.
             for (int i = 0; i < 4; ++i)
-                osc[i].reset (stack == 1 && i == 0 ? 0.0f : random.unipolar());
+                osc[i].reset (stack == 1 && i == 0 && ! poly ? 0.0f : random.unipolar());
         }
 
         if (retrigger)
@@ -174,8 +181,7 @@ namespace dsp
             modeFade = 0.0f;
         }
 
-        const auto velocityCurve = std::pow (velocity, 1.3f);
-        const auto keyOctaves = ((float) note - 60.0f) / 12.0f;
+        const auto curveTarget = std::pow (velocity, 1.3f);
         const auto noiseOn = c.noiseLevel.start > 0.0f || c.noiseLevel.end (numSamples) > 0.0f;
         const auto maxCutoff = std::min (20000.0f, 0.42f * c.sampleRate);
         const auto invRate = 1.0f / c.sampleRate;
@@ -197,6 +203,10 @@ namespace dsp
                 pitch = targetPitch + (pitch - targetPitch) * c.glideCoef;
             else
                 pitch = targetPitch;
+
+            velocityNow += (velocity - velocityNow) * c.velocityCoef;
+            velocityCurve += (curveTarget - velocityCurve) * c.velocityCoef;
+            const auto keyOctaves = (pitch - 60.0f) * (1.0f / 12.0f); // follows the glide
 
             const auto lfoValue = c.lfo[i];
             const auto semis = pitch + c.pitchOffset + c.pitchMod[i] + pitchEnv.process() * c.pitchEnvSemis + driftSemis;
@@ -227,7 +237,7 @@ namespace dsp
 
             const auto env = filterEnv.process();
             const auto cutoffOct = c.cutoffOct.at (i) + c.keyTrack.at (i) * keyOctaves + c.filterEnvOct.at (i) * env
-                                   + c.lfoFilterOct.at (i) * lfoValue + c.filterVelOct.at (i) * (velocity - 1.0f)
+                                   + c.lfoFilterOct.at (i) * lfoValue + c.filterVelOct.at (i) * (velocityNow - 1.0f)
                                    + vintage * 0.25f * driftCutoff;
             const auto ladderK = c.ladderK.at (i), svfK = c.svfK.at (i), drive = c.drive.at (i);
             const auto hz = juce::jlimit (16.0f, maxCutoff, std::exp2 (cutoffOct));
@@ -285,6 +295,7 @@ namespace dsp
             voices[i].prepare (i);
         heldNotes.reserve (128);
         heldVelocities.reserve (128);
+        heldCounts.reserve (128);
 
         // The knob smoothers: 15 ms, worked out per sample and applied per chunk with ramps
         smoothPerSample = std::exp (-1.0f / (0.015f * osRate));
@@ -305,6 +316,7 @@ namespace dsp
             v.kill();
         heldNotes.clear();
         heldVelocities.clear();
+        heldCounts.clear();
         sustainPedal = false;
         modWheel = 0.0f;
         bendTarget = 0.0f;
@@ -570,6 +582,7 @@ namespace dsp
         chunk.copyGainCoef = 1.0f - std::exp (-1.0f / (0.004f * osRate));
         chunk.modeFadeStep = 1.0f / (0.01f * osRate);
         chunk.wanderCoef = 1.0f - std::exp (-12.0f / osRate);
+        chunk.velocityCoef = 1.0f - std::exp (-1.0f / (0.003f * osRate));
         chunk.pitchEnvSemis = p.pEnvAmount;
         chunk.fastReleaseCoef = std::exp (-4.6f / (0.005f * osRate));
 
@@ -714,6 +727,9 @@ namespace dsp
         if (p.voiceMode == 0)
         {
             auto* voice = findVoiceFor (note);
+            // The same key again while it's still held (from a second source) counts twice, so
+            // the first note-off doesn't cut a note that's still being held
+            const auto holds = voice != nullptr && voice->keyDown ? voice->keyCount + 1 : 1;
             if (voice == nullptr)
                 for (auto& v : voices)
                     if (! v.isActive())
@@ -733,22 +749,27 @@ namespace dsp
             }
 
             const auto glideFrom = glideOn && lastPitch >= 0.0f ? lastPitch : -1.0f;
-            voice->start (note, velocity, glideFrom, true, ! voice->isActive(), stack);
+            voice->start (note, velocity, glideFrom, true, ! voice->isActive(), stack, true);
+            voice->keyCount = holds;
             voice->startedAt = ++noteCounter;
         }
         else
         {
             const auto legato = p.voiceMode == 2;
             const auto wasHeld = ! heldNotes.empty();
+            int holds = 1;
             for (size_t i = 0; i < heldNotes.size(); ++i)
                 if (heldNotes[i] == note)
                 {
+                    holds = heldCounts[i] + 1;
                     heldNotes.erase (heldNotes.begin() + (long) i);
                     heldVelocities.erase (heldVelocities.begin() + (long) i);
+                    heldCounts.erase (heldCounts.begin() + (long) i);
                     break;
                 }
             heldNotes.push_back (note);
             heldVelocities.push_back (velocity);
+            heldCounts.push_back (holds);
 
             auto& voice = voices[0];
             for (int i = 1; i < maxVoices; ++i)
@@ -777,6 +798,8 @@ namespace dsp
             for (auto& v : voices)
                 if (v.isActive() && v.note == note && v.keyDown)
                 {
+                    if (--v.keyCount > 0)
+                        continue; // still held from somewhere else
                     if (sustainPedal)
                     {
                         v.keyDown = false;
@@ -791,8 +814,11 @@ namespace dsp
         for (size_t i = 0; i < heldNotes.size(); ++i)
             if (heldNotes[i] == note)
             {
+                if (--heldCounts[i] > 0)
+                    return; // still held from somewhere else
                 heldNotes.erase (heldNotes.begin() + (long) i);
                 heldVelocities.erase (heldVelocities.begin() + (long) i);
+                heldCounts.erase (heldCounts.begin() + (long) i);
                 break;
             }
 
@@ -836,5 +862,6 @@ namespace dsp
             }
         heldNotes.clear();
         heldVelocities.clear();
+        heldCounts.clear();
     }
 }

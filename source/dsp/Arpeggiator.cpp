@@ -106,9 +106,7 @@ namespace dsp
                 else if (m.isAllNotesOff() || m.isAllSoundOff())
                     physical.clear();
                 else if (m.isNoteOff())
-                    physical.erase (std::remove_if (physical.begin(), physical.end(),
-                                                    [&] (const Held& h) { return h.note == m.getNoteNumber(); }),
-                                    physical.end());
+                    releasePhysical (m.getNoteNumber());
                 output.addEvent (m, juce::jlimit (0, std::max (0, numSamples - 1), metadata.samplePosition));
             }
             internalBeat += numSamples * beatsPerSample;
@@ -222,14 +220,15 @@ namespace dsp
 
     void Arpeggiator::addPhysical (int note, float velocity)
     {
-        // The same key twice (a host can send that) is still one key
+        // The same key twice (a host can send that) is one key, held until both let go
         for (auto& h : physical)
             if (h.note == note)
             {
                 h.velocity = velocity;
+                ++h.count;
                 return;
             }
-        physical.push_back ({ note, velocity });
+        physical.push_back ({ note, velocity, 1 });
     }
 
     void Arpeggiator::startRunning (bool hostPlaying, double beat, double stepBeats, double lateBeats, float swing)
@@ -274,10 +273,20 @@ namespace dsp
             startRunning (hostPlaying, beat, stepBeats, lateBeats, swing);
     }
 
-    void Arpeggiator::handleNoteOff (int note, int sample, bool hold)
+    bool Arpeggiator::releasePhysical (int note)
     {
+        for (auto& h : physical)
+            if (h.note == note && --h.count > 0)
+                return false; // still held from somewhere else
         physical.erase (std::remove_if (physical.begin(), physical.end(), [&] (const Held& h) { return h.note == note; }),
                         physical.end());
+        return true;
+    }
+
+    void Arpeggiator::handleNoteOff (int note, int sample, bool hold)
+    {
+        if (! releasePhysical (note))
+            return;
         if (! hold)
             playing = physical;
 

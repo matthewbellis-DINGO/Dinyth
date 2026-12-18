@@ -11,6 +11,8 @@ PresetBrowser::PresetBrowser (UiContext& c) : context (c), presets (c.processor.
         addAndMakeVisible (*box);
     }
     refresh();
+    folderChanged = PresetManager::userFolder().getLastModificationTime();
+    folderExisted = PresetManager::userFolder().isDirectory();
     startTimerHz (5);
 }
 
@@ -72,17 +74,19 @@ void PresetBrowser::timerCallback()
         return;
     }
 
-    // Look for new files in the presets folder every couple of seconds
+    // Every couple of seconds, see if the presets folder changed (a file added, removed or
+    // renamed changes the folder's date): one cheap look, not a listing of every file
     if (++ticks % 10 != 0)
         return;
-    const auto files = PresetManager::userFolder().findChildFiles (juce::File::findFiles, false,
-                                                                   juce::String ("*") + PresetManager::fileExtension);
-    int userCount = 0;
-    for (auto& e : all)
-        if (e.factoryIndex < 0)
-            ++userCount;
-    if (files.size() != userCount)
+    const auto folder = PresetManager::userFolder();
+    const auto changed = folder.getLastModificationTime();
+    const auto exists = folder.isDirectory();
+    if (changed != folderChanged || exists != folderExisted)
+    {
+        folderChanged = changed;
+        folderExisted = exists;
         refresh();
+    }
 }
 
 void PresetBrowser::CategoryModel::paintListBoxItem (int row, juce::Graphics& g, int width, int height, bool selected)

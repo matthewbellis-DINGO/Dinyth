@@ -38,12 +38,19 @@ namespace dsp
                 t.reset();
         wet.reset (0.0f);
         depthSamples.reset (0.0005f * sampleRate);
+        started = false;
     }
 
     void JunoChorus::process (float* left, float* right, int numSamples, int mode)
     {
         if (mode != 0)
             lastMode = mode;
+        if (! started) // the first block after prepare starts where the settings are, no fade-in
+        {
+            wet.reset (mode != 0 ? 1.0f : 0.0f);
+            depthSamples.reset ((lastMode == 2 ? 1.1f : lastMode == 3 ? 0.3f : 0.5f) * 0.001f * sampleRate);
+            started = true;
+        }
         if (mode == 0 && wet.value < 0.0001f)
         {
             // Keep the lines filled, so switching on doesn't start with a gap
@@ -107,10 +114,16 @@ namespace dsp
         lastOut[0] = lastOut[1] = 0.0f;
         wet.reset (0.0f);
         firstBlock = true;
+        fresh = true;
     }
 
     void Phaser::process (float* left, float* right, int numSamples, float rate, float depth, float feedback, float mix, bool on)
     {
+        if (fresh) // the first block after prepare starts where the settings are; later switches fade
+        {
+            wet.reset (on ? mix : 0.0f);
+            fresh = false;
+        }
         if (! on && wet.value < 0.0001f)
             return;
 
@@ -176,10 +189,19 @@ namespace dsp
             t.reset();
         wowNoise.reset();
         wet.reset (0.0f);
+        started = false;
     }
 
     void TapeWobble::process (float* left, float* right, int numSamples, float wow, float flutter, float age, bool on)
     {
+        if (! started) // the first block after prepare starts where the settings are, no fade-in
+        {
+            wet.reset (on ? 1.0f : 0.0f);
+            depthWow.reset (3.0f * wow * std::sqrt (wow) * 0.001f * sampleRate);
+            depthFlutter.reset (0.3f * flutter * std::sqrt (flutter) * 0.001f * sampleRate);
+            ageAmount.reset (age);
+            started = true;
+        }
         if (! on && wet.value < 0.0001f)
         {
             for (int i = 0; i < numSamples; ++i)
@@ -191,7 +213,7 @@ namespace dsp
         }
 
         const auto msToSamples = 0.001f * sampleRate;
-        const auto baseDelay = 6.0f * msToSamples;
+        const auto minimumDelay = std::max (3.0f, 0.25f * msToSamples);
         const auto wowTarget = 3.0f * wow * std::sqrt (wow) * msToSamples;
         const auto flutterTarget = 0.3f * flutter * std::sqrt (flutter) * msToSamples;
 
@@ -211,7 +233,10 @@ namespace dsp
 
             const auto wowSignal = 0.6f * std::sin (twoPi * wowPhase) + 0.8f * drift;
             const auto flutterSignal = 0.7f * std::sin (twoPi * flutterPhase) + 0.3f * std::sin (twoPi * flutterPhase2);
-            const auto delay = baseDelay + depthWow.process (wowTarget) * wowSignal + depthFlutter.process (flutterTarget) * flutterSignal;
+            // The wobble only ever adds delay on top of a tiny minimum (wowSignal is -1.4 to 1.4,
+            // flutterSignal -1 to 1), so the tape makes the sound about 1 ms late, not 6
+            const auto delay = minimumDelay + depthWow.process (wowTarget) * (1.4f + wowSignal)
+                               + depthFlutter.process (flutterTarget) * (1.0f + flutterSignal);
             // Age glides (switching tape off fades it out with the settings it had)
             const auto a = ageAmount.process (age);
             if ((toneClock++ & 31) == 0)
@@ -264,6 +289,7 @@ namespace dsp
         firstBlock = true;
         crossfade = 1.0f;
         tunedTone = -1.0f;
+        staleAge = -1;
         samplesSinceOff = 1 << 30;
     }
 
@@ -278,6 +304,8 @@ namespace dsp
             feedbackAmount.reset (feedback);
             toneKnob.reset (toneAmount);
             pingPongAmount.reset (pingPong ? 1.0f : 0.0f);
+            wet.reset (on ? mix : 0.0f);
+            inputGain.reset (on ? 1.0f : 0.0f);
             firstBlock = false;
         }
         if (crossfade >= 1.0f)
@@ -316,7 +344,14 @@ namespace dsp
             }
             return;
         }
+        // Switched back on before the lines were empty: what was in them from before is stale
+        // (old echoes). Reads that reach that far back give silence until fresh sound gets there.
+        if (samplesSinceOff > 0 && samplesSinceOff < line[0].size())
+            staleAge = samplesSinceOff;
         samplesSinceOff = 0;
+        auto readFresh = [this] (int channel, float delay) {
+            return staleAge >= 0 && delay + 2.0f >= (float) staleAge ? 0.0f : line[channel].read (delay);
+        };
 
         for (int i = 0; i < numSamples; ++i)
         {
@@ -334,15 +369,17 @@ namespace dsp
             }
 
             const auto d = time.process (headTarget);
-            auto rawLeft = line[0].read (d);
-            auto rawRight = line[1].read (d);
+            if (staleAge >= 0 && ++staleAge > line[0].size())
+                staleAge = -1;
+            auto rawLeft = readFresh (0, d);
+            auto rawRight = readFresh (1, d);
             if (crossfade < 1.0f)
             {
                 // Equal-power: the old and new echoes don't line up, so their powers add
                 const auto newGain = std::sin (crossfade * pi * 0.5f);
                 const auto oldGain = std::cos (crossfade * pi * 0.5f);
-                rawLeft = rawLeft * newGain + line[0].read (fadeFromTime) * oldGain;
-                rawRight = rawRight * newGain + line[1].read (fadeFromTime) * oldGain;
+                rawLeft = rawLeft * newGain + readFresh (0, fadeFromTime) * oldGain;
+                rawRight = rawRight * newGain + readFresh (1, fadeFromTime) * oldGain;
                 crossfade = std::min (1.0f, crossfade + crossfadeStep);
             }
             const auto echoLeft = lowCut[0].process (damp[0].process (rawLeft));
@@ -413,6 +450,7 @@ namespace dsp
         wet.reset (0.0f);
         inputGain.reset (0.0f);
         firstBlock = true;
+        everRun = false;
         clearing = -1;
         tunedTone = -1.0f;
     }
@@ -429,6 +467,12 @@ namespace dsp
     void PlateReverb::process (float* left, float* right, int numSamples, float size, float toneAmount,
                                float preDelayMs, float mix, bool on)
     {
+        if (! everRun) // the first block after prepare starts where the settings are; later switches fade
+        {
+            wet.reset (on ? mix : 0.0f);
+            inputGain.reset (on ? 1.0f : 0.0f);
+            everRun = true;
+        }
         if (! on && wet.value < 0.0001f && inputGain.value < 0.0001f)
         {
             // Switched off: empty the lines one per block (never one big clear on the audio
@@ -551,6 +595,7 @@ namespace dsp
         wasPlaying = false;
         duckBlend = 1.0f;
         lastDuck = 0.0f;
+        started = false;
     }
 
     void Pump::process (float* left, float* right, int numSamples, float amount, double cycleBeats, const TempoInfo& tempo, bool on)
@@ -573,6 +618,11 @@ namespace dsp
         clockEnd = startBeat + numSamples * beatsPerSample;
         internalBeat = tempo.isPlaying ? clockEnd : internalBeat + numSamples * beatsPerSample;
 
+        if (! started)
+        {
+            depth.reset (on ? amount : 0.0f);
+            started = true;
+        }
         if (! on && depth.value < 0.0001f)
             return;
 
@@ -581,7 +631,8 @@ namespace dsp
         {
             const auto d = depth.process (on ? amount : 0.0f);
             const auto beat = startBeat + i * beatsPerSample;
-            const auto phase = (float) std::fmod (beat / cycleBeats, 1.0);
+            const auto cycles = beat / cycleBeats;
+            const auto phase = (float) (cycles - std::floor (cycles)); // 0 to 1, also before bar 1
             // A quick dip at the start of each beat, then a smooth swell back up
             auto duck = phase < 0.015f ? phase / 0.015f : std::exp (-(phase - 0.015f) * 7.0f);
             if (duckBlend < 1.0f)
@@ -599,22 +650,64 @@ namespace dsp
     //==============================================================================
     void Limiter::prepare (float sampleRate)
     {
-        releaseCoef = std::exp (-1.0f / (0.12f * sampleRate));
+        length = std::max (2, (int) std::lround (0.0015 * sampleRate));
+        delayLeft.assign ((size_t) length - 1, 0.0f);
+        delayRight.assign ((size_t) length - 1, 0.0f);
+        box.assign ((size_t) length, 1.0f);
+        minIndex.assign ((size_t) length + 1, 0);
+        minValue.assign ((size_t) length + 1, 1.0f);
+        releaseCoef = 1.0f - std::exp (-1.0f / (0.12f * sampleRate));
         reset();
     }
 
-    void Limiter::reset() { envelope = 0.0f; }
+    void Limiter::reset()
+    {
+        std::fill (delayLeft.begin(), delayLeft.end(), 0.0f);
+        std::fill (delayRight.begin(), delayRight.end(), 0.0f);
+        std::fill (box.begin(), box.end(), 1.0f);
+        boxSum = (double) length;
+        minHead = minTail = 0;
+        counter = 0;
+        pos = delayPos = 0;
+        gain = 1.0f;
+    }
 
     void Limiter::process (float* left, float* right, int numSamples)
     {
+        // For each sample: the gain it needs; the lowest of those over the look-ahead; that,
+        // averaged over the look-ahead (a smooth ramp down that is never too late); a slow
+        // release back up. The sound is delayed by length - 1 samples to line up with its gain.
+        const auto slots = length + 1;
         for (int i = 0; i < numSamples; ++i)
         {
             const auto peak = std::max (std::abs (left[i]), std::abs (right[i]));
-            envelope = peak > envelope ? peak : envelope * releaseCoef + peak * (1.0f - releaseCoef);
-            const auto g = envelope > ceiling ? ceiling / envelope : 1.0f;
-            lowestGain = std::min (lowestGain, g);
-            left[i] = juce::jlimit (-1.0f, 1.0f, left[i] * g);
-            right[i] = juce::jlimit (-1.0f, 1.0f, right[i] * g);
+            const auto need = peak > ceiling ? ceiling / peak : 1.0f;
+
+            // Running minimum (a queue of falling values, oldest first)
+            while (minTail != minHead && minValue[(size_t) ((minTail - 1 + slots) % slots)] >= need)
+                minTail = (minTail - 1 + slots) % slots;
+            minValue[(size_t) minTail] = need;
+            minIndex[(size_t) minTail] = counter;
+            minTail = (minTail + 1) % slots;
+            while (counter - minIndex[(size_t) minHead] >= length)
+                minHead = (minHead + 1) % slots;
+            const auto lowest = minValue[(size_t) minHead];
+
+            boxSum += (double) lowest - box[(size_t) pos];
+            box[(size_t) pos] = lowest;
+            const auto smooth = (float) (boxSum / length);
+            gain = smooth < gain ? smooth : gain + (smooth - gain) * releaseCoef;
+            lowestGain = std::min (lowestGain, gain);
+
+            pos = (pos + 1) % length;
+            const auto outLeft = delayLeft[(size_t) delayPos], outRight = delayRight[(size_t) delayPos];
+            delayLeft[(size_t) delayPos] = left[i];
+            delayRight[(size_t) delayPos] = right[i];
+            delayPos = (delayPos + 1) % (length - 1);
+            ++counter;
+
+            left[i] = juce::jlimit (-1.0f, 1.0f, outLeft * gain);
+            right[i] = juce::jlimit (-1.0f, 1.0f, outRight * gain);
         }
     }
 
@@ -647,6 +740,7 @@ namespace dsp
         for (auto& d : dcBlock)
             d.reset();
         volume.reset (1.0f);
+        firstBlock = true;
     }
 
     void FxChain::process (float* left, float* right, int numSamples, const EngineParams& p, const TempoInfo& tempo)
@@ -675,7 +769,12 @@ namespace dsp
 
         pump.process (left, right, numSamples, p.pumpAmount, Params::pumpRateBeats (p.pumpRate), tempo, p.pumpOn);
 
-        const auto target = dbToGain (p.masterVolumeDb);
+        const auto target = dbToGain (p.masterVolumeDb + p.presetLevelDb);
+        if (firstBlock)
+        {
+            volume.reset (target); // start at the right level, not glide to it from 0 dB
+            firstBlock = false;
+        }
         for (int i = 0; i < numSamples; ++i)
         {
             const auto g = volume.process (target);

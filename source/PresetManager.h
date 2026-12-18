@@ -9,6 +9,7 @@ struct FactoryPreset
     juce::String name;
     juce::String category;
     std::vector<std::pair<juce::String, float>> values;
+    float levelDb = 0.0f; // the preset's own level, so every preset is equally loud (Volume stays yours)
 };
 
 // The built-in sounds (FactoryPresets.cpp)
@@ -37,6 +38,8 @@ public:
     void loadFactory (int index);
     bool loadUserFile (const juce::File&);
     bool saveUser (const juce::String& name);
+    // The file a user preset of this name is saved to (it may not exist yet)
+    static juce::File userFileFor (const juce::String& name);
     void next();
     void previous();
 
@@ -47,17 +50,31 @@ public:
     void setCurrentName (const juce::String& n) { currentName = n; }
 
     static juce::File userFolder();
+    static void setUserFolderForTests (const juce::File& folder); // empty = the real folder
+
+    // The preset's own level (dB), applied on top of your Volume so every preset is equally loud
+    float getLevelDb() const { return levelDb.load(); }
+    void setLevelDb (float db) { levelDb.store (db); } // when a project reopens
+
+    // Odd while a preset is being applied. The audio thread reads the settings only when it's even
+    // and unchanged across its read, so it hears the old preset or the new one, never a mix.
+    std::atomic<unsigned> changeSequence { 0 };
+
+    // Called after each setting a preset load changes (tests use it to interrupt a load)
+    std::function<void()> onApplyStepForTests;
     static constexpr const char* userCategory = "User";
     static constexpr const char* fileExtension = ".dinyth";
 
 private:
     void setValue (const juce::String& id, float realValue);
     void resetToDefaults();
-    void applyAll (const std::vector<std::pair<juce::String, float>>& values);
+    void applyAll (const std::vector<std::pair<juce::String, float>>& values, float newLevelDb);
     void step (int direction);
 
     juce::AudioProcessorValueTreeState& apvts;
     juce::String currentName { "Init" };
+    std::atomic<float> levelDb { initLevelDb() };
+    static float initLevelDb();
     std::vector<std::pair<juce::String, float>>* batch = nullptr;
     juce::Random random;
 };

@@ -40,10 +40,12 @@ will come back with changes. He'd rather have fewer features done well; ideas go
 ## How Dinyth works (technical map)
 
 Signal flow: MIDI -> `dsp/Arpeggiator` (rewrites MIDI when on) -> `dsp/SynthEngine`
-(8 voices oversampled to about 176-192 kHz: 4x at 44.1/48k, 2x at 88.2/96k (`osOrder`, set in
-prepare); global HPF and Drive at the same rate, then JUCE's IIR half-band downsamplers, then
-x0.33 headroom) -> `dsp/FxChain` (Phaser, Juno Chorus, Tape, Delay, Plate
-Reverb, Pump, 5 Hz DC blocker, Volume, Limiter at -0.3 dB).
+(8 voices oversampled to about 176-192 kHz: 4x at 44.1/48k, 2x at 88.2/96k, none above 120k
+(`osOrder`, set in prepare); global HPF and Drive at the same rate, then JUCE's IIR half-band
+downsamplers, then x0.33 headroom) -> `dsp/FxChain` (Phaser, Juno Chorus, Tape, Delay, Plate
+Reverb, Pump, 5 Hz DC blocker, Volume + the preset's level, look-ahead Limiter: 1.5 ms,
+ceiling 0.966). The oversampler and limiter delays are reported to the host as latency
+(`setLatencySamples` in prepareToPlay; a test checks it matches what you hear).
 
 - `source/Params.h/.cpp`: every parameter (IDs, ranges, choice lists, the help-bar text and
   the short labels). Shared knob-to-value mappings live in `Params.h` (hpfHz, glideSeconds,
@@ -64,8 +66,12 @@ Reverb, Pump, 5 Hz DC blocker, Volume, Limiter at -0.3 dB).
   I 0.513 Hz +-0.5 ms, II 0.863 Hz +-1.1 ms; I+II is our fast shimmer), 6-stage phaser,
   tape wow/flutter, ping-pong delay, Dattorro plate (1997 lengths/taps, scaled from 29761 Hz).
 - `source/PresetManager.*`, `source/FactoryPresets.cpp`: factory sounds (only the values that
-  differ from Init; each sets masterVolume for loudness matching), user presets as XML in
-  Documents\Dinyth\Presets (*.dinyth), next/previous, Random (picks a kind of sound first).
+  differ from Init; the last number of each is its hidden level in dB, for loudness matching),
+  user presets as XML in Documents\Dinyth\Presets (*.dinyth, version 2 stores `level`),
+  next/previous, Random (picks a kind of sound first). Presets never touch the Volume knob: it's
+  yours. The level is saved in projects as `presetLevel`. Loading is a seqlock
+  (`changeSequence`): the audio thread hears the old preset or the new one, never a mix.
+  Save asks before replacing a sound of the same name.
 - `source/ui/`: Theme (colours), LookAndFeel, Controls (Knob, Segmented, Power, Choice,
   Panel, HelpHover), Views (Scope, EnvelopeView, LfoView, HelpBar), PresetBrowser, Pages.
   `PluginEditor` draws everything at 1100x720 and scales it to the window.
@@ -73,10 +79,18 @@ Reverb, Pump, 5 Hz DC blocker, Volume, Limiter at -0.3 dB).
   not silent / no DC; every parameter at min and max; random sounds; arp; voices; state
   save/reopen; user preset round trip; every page draws. `DINYTH_RENDER_DIR` writes WAVs,
   `DINYTH_SCREENSHOT_DIR` writes page PNGs.
-- `HostTests.cpp` ([host]): counts heap allocations inside processBlock (global operator new;
-  must be 0), blocks bigger than prepared, mono, 0-sample blocks, MIDI past the block end,
-  re-prepare mid-note, playing without ppq; arp switched on while holding, 100% gate ties,
-  LFO delay with the arp.
+- `HostTests.cpp` ([host]): counts heap allocations inside processBlock (operator new, and
+  malloc/realloc/calloc on Linux; must be 0; off in sanitizer builds), blocks bigger than
+  prepared, mono, 0-sample blocks, MIDI past the block end, re-prepare mid-note, playing
+  without ppq; arp switched on while holding, 100% gate ties, LFO delay with the arp; the same
+  key from two sources; a preset load interrupted half way; silent voices freed; idle CPU;
+  the delay switched back on; and a chaos run (random MIDI, knobs, presets and host moves).
+- `LevelTests.cpp` ([levels]): every preset within 1 dB of the loudness target and never
+  limited on the test phrase; an 8-note full-velocity chord limited by < 0.5 dB; Volume never
+  moved by presets; reported latency = measured; tail length covers the ringing.
+  `[reference]` compares every preset with `tests/reference/presets.csv` (loudness, peak,
+  brightness, limiting); `DINYTH_UPDATE_REFERENCE=1` rewrites it, only in a commit that says
+  REFERENCE CHANGE.
 - `TempoTests.cpp` ([tempo]): arp, synced LFO, delay and pump at 12 tempos, 4 sample rates and
   8 buffer sizes, plus loops, jumps, tempo changes and stop/start. `QualityTests.cpp`
   ([quality]): tuning, a click score for ~50 note events and knob/switch moves, stuck notes,
@@ -87,7 +101,14 @@ Reverb, Pump, 5 Hz DC blocker, Volume, Limiter at -0.3 dB).
 
 - Anything that can change mid-note must glide or crossfade: knobs via the chunk smoothers,
   Stack copies fade in/out (per-copy gains), filter type switches crossfade for 10 ms, chorus
-  depth and tape age glide. A new knob that scales the sound needs a smoother too.
+  depth and tape age glide, velocity glides over 3 ms when a voice is retriggered, key
+  tracking follows the glided pitch. A new knob that scales the sound needs a smoother too.
+- But the first block after prepare starts exactly where the settings are (no fade-in from
+  0): Volume, and every effect's wet/depth. Only later changes glide.
+- Poly notes start their oscillator at a random point (like a Juno's free-running DCOs), so a
+  chord struck at once doesn't stack its waves into one spike. Mono starts at the same point
+  every time (punchy). Tests that time onsets use a square wave, which doesn't care.
+- Timing tests measure from where the host hears it: after `getLatencySamples()`.
 - Nothing may depend on the host's buffer size: per-sample or seconds-based clocks only (the
   Vintage wander counts seconds, not chunks).
 - Per-sample coefficients must be converted for the sample rate (the reverb damping is tuned at
@@ -103,15 +124,24 @@ Reverb, Pump, 5 Hz DC blocker, Volume, Limiter at -0.3 dB).
   instead of jumping; All Sound Off is a 5 ms fade, not a cut.
 - Long times need double precision at 192 kHz: the LFO phase and the envelopes are doubles.
   Bar-long LFO cycles follow the host's time signature and bar count.
-- Known gaps: the tape adds about 6 ms of delay while on (not reported as latency); switching
-  the delay back on within one delay time can bring back the old echo; Arp Sparkle sits 2.4 dB under the loudness target (its volume is at
-  the +12 dB maximum); Chord Stab and Laser Zap 1.5-2.6 dB under (raising them would clip their
-  peaks).
+- Known gaps: the tape's wobble is a moving delay (0.25 ms plus about 1 ms at the default Wow,
+  up to 5 ms at full Wow) that isn't reported as latency, by choice: reporting it would delay
+  everyone. The "fussy click finder" (third-difference score) still flags one-pole smoother
+  starts and some switches (LFO shape, Voice mode); it prints, it doesn't fail yet.
 
 ## Loudness
 
-Factory presets are matched to about -16 dB (loudest 300 ms) by their masterVolume value. After
-changing a preset's sound, re-render (`DINYTH_RENDER_DIR`) and re-match it.
+Factory presets are matched to -21.5 dB (loudest 300 ms of the test phrase, within 1 dB) by
+their hidden level, leaving room for 8-note full-velocity chords without the limiter. After
+changing a preset's sound, run `DINYTH_VERBOSE=1 Builds/Tests "Every preset sits at the same
+loudness,A full 8-note chord*"`, move its level by (target - measured), check the chord test,
+and regenerate the reference CSV (REFERENCE CHANGE).
+
+## Review rounds
+
+`docs/REVIEW.md`: how Dinyth is reviewed and improved (fresh reviewer each round with
+`docs/review-prompt.md`, word for word; findings become failing tests first; pass marks only
+get stricter; every score recorded unedited).
 
 ## Coming soon (not in V1)
 
