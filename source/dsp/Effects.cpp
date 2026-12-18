@@ -25,6 +25,7 @@ namespace dsp
             for (auto& t : channel)
                 t.setCutoff (9000.0f, sampleRate);
         wet.setTime (0.03f, sampleRate);
+        depthSamples.setTime (0.08f, sampleRate);
         reset();
     }
 
@@ -36,6 +37,7 @@ namespace dsp
             for (auto& t : channel)
                 t.reset();
         wet.reset (0.0f);
+        depthSamples.reset (0.0005f * sampleRate);
     }
 
     void JunoChorus::process (float* left, float* right, int numSamples, int mode)
@@ -75,11 +77,12 @@ namespace dsp
             const auto w = wet.process (mode != 0 ? 1.0f : 0.0f);
             const auto lfo = triangle (phase1);
             advance (phase1, step);
+            const auto d = depthSamples.process (depth);
 
             line[0].push (left[i]);
             line[1].push (right[i]);
-            const auto wetLeft = tone[0][1].process (tone[0][0].process (line[0].read (centre + depth * lfo)));
-            const auto wetRight = tone[1][1].process (tone[1][0].process (line[1].read (centre - depth * lfo)));
+            const auto wetLeft = tone[0][1].process (tone[0][0].process (line[0].read (centre + d * lfo)));
+            const auto wetRight = tone[1][1].process (tone[1][0].process (line[1].read (centre - d * lfo)));
 
             left[i] = left[i] * (1.0f - 0.52f * w) + wetLeft * 0.72f * w;
             right[i] = right[i] * (1.0f - 0.52f * w) + wetRight * 0.72f * w;
@@ -150,6 +153,7 @@ namespace dsp
         wet.setTime (0.05f, sampleRate);
         depthWow.setTime (0.1f, sampleRate);
         depthFlutter.setTime (0.1f, sampleRate);
+        ageAmount.setTime (0.05f, sampleRate);
         reset();
     }
 
@@ -175,11 +179,6 @@ namespace dsp
             return;
         }
 
-        const auto toneHz = 20000.0f * std::pow (0.22f, age);
-        for (auto& t : tone)
-            t.setCutoff (toneHz, sampleRate);
-        const auto grit = 1.0f + age * 1.5f;
-        const auto gritMakeup = 1.0f / (1.0f + age * 0.45f);
         const auto msToSamples = 0.001f * sampleRate;
         const auto baseDelay = 6.0f * msToSamples;
         const auto wowTarget = 3.0f * wow * std::sqrt (wow) * msToSamples;
@@ -202,6 +201,16 @@ namespace dsp
             const auto wowSignal = 0.6f * std::sin (twoPi * wowPhase) + 0.8f * drift;
             const auto flutterSignal = 0.7f * std::sin (twoPi * flutterPhase) + 0.3f * std::sin (twoPi * flutterPhase2);
             const auto delay = baseDelay + depthWow.process (wowTarget) * wowSignal + depthFlutter.process (flutterTarget) * flutterSignal;
+            // Age glides (switching tape off fades it out with the settings it had)
+            const auto a = ageAmount.process (age);
+            if ((toneClock++ & 31) == 0)
+            {
+                const auto toneHz = 20000.0f * std::pow (0.22f, a);
+                for (auto& t : tone)
+                    t.setCutoff (toneHz, sampleRate);
+            }
+            const auto grit = 1.0f + a * 1.5f;
+            const auto gritMakeup = 1.0f / (1.0f + a * 0.45f);
 
             for (int ch = 0; ch < 2; ++ch)
             {
@@ -352,7 +361,8 @@ namespace dsp
 
         const auto decay = 0.3f + 0.65f * size;
         const auto decayDiffusion2 = juce::jlimit (0.25f, 0.5f, decay + 0.15f);
-        const auto damping = 0.7f * std::pow (1.0f - toneAmount, 1.5f) + 0.005f;
+        // The damping is tuned at 48 kHz; converted so the tail is equally bright at any sample rate
+        const auto damping = std::pow (0.7f * std::pow (1.0f - toneAmount, 1.5f) + 0.005f, 48000.0f / sampleRate);
         bandwidth.setCutoff (4000.0f * std::pow (4.5f, toneAmount), sampleRate);
         const auto preSamples = std::max (1, (int) (preDelayMs * 0.001f * sampleRate));
         const auto excursion = 16.0f * sampleRate / 29761.0f;

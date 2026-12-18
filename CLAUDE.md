@@ -72,6 +72,24 @@ Volume, Limiter at -0.3 dB).
   not silent / no DC; every parameter at min and max; random sounds; arp; voices; state
   save/reopen; user preset round trip; every page draws. `DINYTH_RENDER_DIR` writes WAVs,
   `DINYTH_SCREENSHOT_DIR` writes page PNGs.
+- `TempoTests.cpp` ([tempo]): arp, synced LFO, delay and pump at 12 tempos, 4 sample rates and
+  8 buffer sizes, plus loops, jumps, tempo changes and stop/start. `QualityTests.cpp`
+  ([quality]): tuning, a click score for ~50 note events and knob/switch moves, stuck notes,
+  same sound at every sample rate and buffer size, aliasing at 44.1k, CPU and fading tails.
+  `DINYTH_VERBOSE=1` prints per-preset numbers. Keep every click score near 1.
+
+## Rules that keep it clean (learned the hard way, Dec 2026)
+
+- Anything that can change mid-note must glide or crossfade: knobs via the chunk smoothers,
+  Stack copies fade in/out (per-copy gains), filter type switches crossfade for 10 ms, chorus
+  depth and tape age glide. A new knob that scales the sound needs a smoother too.
+- Nothing may depend on the host's buffer size: per-sample or seconds-based clocks only (the
+  Vintage wander counts seconds, not chunks).
+- Per-sample coefficients must be converted for the sample rate (the reverb damping is tuned at
+  48 kHz and converted). Noise has its own random stream and is scaled by sqrt(rate) so it
+  sounds the same at 44.1, 48 and 96 kHz.
+- The arp re-lines its grid up when the song loops, jumps, starts or stops, and an all-notes-off
+  (what a DAW sends on stop) stops it, held chord included.
 
 ## Loudness
 

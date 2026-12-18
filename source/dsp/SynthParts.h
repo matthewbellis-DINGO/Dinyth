@@ -90,8 +90,8 @@ namespace dsp
 
         void reset() { ic1 = ic2 = 0.0f; }
 
-        // mode: 0 low, 1 band, 2 high. k = 1 / Q.
-        float process (float x, float g, float k, float drive, int mode)
+        // All three outputs from one step: low, band and high. k = 1 / Q.
+        void processAll (float x, float g, float k, float drive, float& low, float& band, float& high)
         {
             const auto v0 = softClip (x * drive * 0.7f) / 0.7f;
             const auto a1 = 1.0f / (1.0f + g * (g + k));
@@ -103,14 +103,18 @@ namespace dsp
             ic1 = 2.0f * v1 - ic1;
             ic2 = 2.0f * v2 - ic2;
 
-            float y;
-            if (mode == 0)
-                y = v2;
-            else if (mode == 1)
-                y = v1 * std::max (k, 0.25f) * 1.5f; // band: keep the peak level steady as Q changes
-            else
-                y = v0 - k * v1 - v2;
-            return y / std::sqrt (drive);
+            const auto makeup = 1.0f / std::sqrt (drive);
+            low = v2 * makeup;
+            band = v1 * std::max (k, 0.25f) * 1.5f * makeup; // band: keep the peak level steady as Q changes
+            high = (v0 - k * v1 - v2) * makeup;
+        }
+
+        // mode: 0 low, 1 band, 2 high
+        float process (float x, float g, float k, float drive, int mode)
+        {
+            float low, band, high;
+            processAll (x, g, k, drive, low, band, high);
+            return mode == 0 ? low : mode == 1 ? band : high;
         }
     };
 

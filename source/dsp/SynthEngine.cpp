@@ -7,13 +7,14 @@ namespace dsp
     void Voice::prepare (int index)
     {
         random = Random (0x9e3779b9u * (uint32_t) (index + 1));
+        noiseSource = Random (0x85ebca6bu * (uint32_t) (index + 1));
         // Each voice is a little different, like the parts in an old synth
         driftPitch = random.bipolar();
         driftCutoff = random.bipolar();
         for (auto& d : copyDrift)
             d = random.bipolar();
         wanderTarget = random.bipolar();
-        wanderCountdown = (int) (random.next() % 600);
+        wanderTime = (float) (random.next() % 600) / 3000.0f;
     }
 
     void Voice::start (int newNote, float newVelocity, float glideFrom, bool retrigger, bool resetPhase, int stack)
@@ -32,6 +33,10 @@ namespace dsp
                 l.reset();
             for (auto& s : svf)
                 s.reset();
+            snapCopyGains = true;
+            stereoFilters = false;
+            filterMode = -1;
+            modeFade = 1.0f;
         }
 
         if (resetPhase)
@@ -99,29 +104,84 @@ namespace dsp
         pitchEnv.coef = c.pitchEnvCoef;
         noiseTone.setCutoff (9000.0f, c.sampleRate);
 
-        // Slow analogue wander
-        if (--wanderCountdown <= 0)
-        {
-            wanderTarget = random.bipolar();
-            wanderCountdown = 300 + (int) (random.next() % 900);
-        }
-        wander += (wanderTarget - wander) * 0.004f;
-
-        const auto driftSemis = c.vintage * (0.07f * driftPitch + 0.06f * wander);
         const auto driftOct = c.vintage * 0.25f * driftCutoff;
         float copyRatio[4];
         for (int s = 0; s < 4; ++s)
             copyRatio[s] = c.detuneRatio[s] * (1.0f + c.vintage * 0.0012f * copyDrift[s]);
 
+        // Stack copies: where each one's level is heading. Copies that were just switched off
+        // keep playing until they've faded out.
+        float targetLeft[4], targetRight[4];
+        for (int s = 0; s < 4; ++s)
+        {
+            const auto on = s < c.stack;
+            targetLeft[s] = on ? c.panLeft[s] * c.stackGain : 0.0f;
+            targetRight[s] = on ? c.panRight[s] * c.stackGain : 0.0f;
+        }
+        if (snapCopyGains)
+        {
+            std::copy (targetLeft, targetLeft + 4, copyGainLeft);
+            std::copy (targetRight, targetRight + 4, copyGainRight);
+            snapCopyGains = false;
+        }
+        int copies = c.stack;
+        for (int s = c.stack; s < 4; ++s)
+        {
+            if (copyGainLeft[s] > 1.0e-5f || copyGainRight[s] > 1.0e-5f)
+                copies = s + 1;
+            else
+                copyGainLeft[s] = copyGainRight[s] = 0.0f;
+        }
+
+        // A stack spreads the copies left and right, so each side needs its own filter from now on
+        if (c.stack > 1 && ! stereoFilters)
+        {
+            ladder[1] = ladder[0];
+            svf[1] = svf[0];
+            stereoFilters = true;
+        }
+
+        // The filter type changed: fade from the old type to the new one
+        if (filterMode < 0)
+        {
+            filterMode = c.filterMode;
+            modeFade = 1.0f;
+        }
+        else if (c.filterMode != filterMode)
+        {
+            if ((filterMode == 0) != (c.filterMode == 0))
+            {
+                // The other kind of filter starts from rest
+                if (c.filterMode == 0)
+                    for (auto& f : ladder)
+                        f.reset();
+                else
+                    for (auto& f : svf)
+                        f.reset();
+            }
+            fadeFromMode = filterMode;
+            filterMode = c.filterMode;
+            modeFade = 0.0f;
+        }
+
         const auto velocityGain = 1.0f - c.ampVel + c.ampVel * std::pow (velocity, 1.3f);
         const auto keyOct = c.keyTrack * ((float) note - 60.0f) / 12.0f;
         const auto velOct = c.filterVelOct * (velocity - 1.0f);
         const auto maxCutoff = std::min (20000.0f, 0.42f * c.sampleRate);
-        const auto stereo = c.stack > 1;
         const auto invRate = 1.0f / c.sampleRate;
 
         for (int i = 0; i < numSamples; ++i)
         {
+            // Slow analogue wander
+            wanderTime -= invRate;
+            if (wanderTime <= 0.0f)
+            {
+                wanderTarget = random.bipolar();
+                wanderTime = 0.1f + (float) (random.next() % 900) / 3000.0f;
+            }
+            wander += (wanderTarget - wander) * c.wanderCoef;
+            const auto driftSemis = c.vintage * (0.07f * driftPitch + 0.06f * wander);
+
             if (c.glideCoef > 0.0f)
                 pitch = targetPitch + (pitch - targetPitch) * c.glideCoef;
             else
@@ -135,19 +195,21 @@ namespace dsp
             const auto duty = Params::pulseDuty (width);
 
             float l = 0.0f, r = 0.0f, low = 0.0f;
-            for (int s = 0; s < c.stack; ++s)
+            for (int s = 0; s < copies; ++s)
             {
                 float saw, pulse, sub;
                 osc[s].process (dt * copyRatio[s], duty, saw, pulse, sub);
-                const auto tone = (saw * c.sawLevel + pulse * c.pulseLevel) * c.stackGain;
-                l += tone * c.panLeft[s];
-                r += tone * c.panRight[s];
+                copyGainLeft[s] += (targetLeft[s] - copyGainLeft[s]) * c.copyGainCoef;
+                copyGainRight[s] += (targetRight[s] - copyGainRight[s]) * c.copyGainCoef;
+                const auto tone = saw * c.sawLevel + pulse * c.pulseLevel;
+                l += tone * copyGainLeft[s];
+                r += tone * copyGainRight[s];
                 if (s == 0)
                     low = sub * c.subLevel;
             }
 
             if (c.noiseLevel > 0.0f)
-                low += noiseTone.process (random.bipolar()) * c.noiseLevel * 1.4f;
+                low += noiseTone.process (noiseSource.bipolar()) * c.noiseLevel * c.noiseScale;
             l += low * 0.7071f;
             r += low * 0.7071f;
 
@@ -156,18 +218,26 @@ namespace dsp
             const auto hz = juce::jlimit (16.0f, maxCutoff, std::exp2 (cutoffOct));
             const auto g = fastTan (pi * hz * invRate);
 
-            float yl, yr;
-            if (c.filterMode == 0)
-            {
-                yl = ladder[0].process (l, g, c.ladderK, c.drive);
-                yr = stereo ? ladder[1].process (r, g, c.ladderK, c.drive) : yl;
-            }
-            else
-            {
-                const auto mode = c.filterMode - 1;
-                yl = svf[0].process (l, g, c.svfK, c.drive, mode);
-                yr = stereo ? svf[1].process (r, g, c.svfK, c.drive, mode) : yl;
-            }
+            // One filter step for one side; while switching type, both types run and crossfade
+            auto filterSide = [&] (int side, float x) {
+                const auto fading = modeFade < 1.0f;
+                float ladderOut = 0.0f, lowOut = 0.0f, bandOut = 0.0f, highOut = 0.0f;
+                if (filterMode == 0 || (fading && fadeFromMode == 0))
+                    ladderOut = ladder[side].process (x, g, c.ladderK, c.drive);
+                if (filterMode != 0 || (fading && fadeFromMode != 0))
+                    svf[side].processAll (x, g, c.svfK, c.drive, lowOut, bandOut, highOut);
+                auto pick = [&] (int mode) { return mode == 0 ? ladderOut : mode == 1 ? lowOut : mode == 2 ? bandOut : highOut; };
+                const auto now = pick (filterMode);
+                if (! fading)
+                    return now;
+                const auto before = pick (fadeFromMode);
+                return before + (now - before) * modeFade;
+            };
+
+            const auto yl = filterSide (0, l);
+            const auto yr = stereoFilters ? filterSide (1, r) : yl;
+            if (modeFade < 1.0f)
+                modeFade = std::min (1.0f, modeFade + c.modeFadeStep);
 
             const auto amp = ampEnv.process() * velocityGain * (1.0f - c.lfoAmp * 0.5f * (1.0f - lfoValue));
             left[i] += yl * amp;
@@ -198,7 +268,8 @@ namespace dsp
 
         // These smoothers step once per 32-sample chunk
         const auto chunkRate = osRate / 32.0f;
-        for (auto* s : { &sCutoff, &sReso, &sSaw, &sPulse, &sSub, &sNoise, &sWidth, &sPwm, &sDrive, &sEnvAmt, &sLfoFilter, &sHpf })
+        for (auto* s : { &sCutoff, &sReso, &sSaw, &sPulse, &sSub, &sNoise, &sWidth, &sPwm, &sDrive, &sEnvAmt, &sLfoFilter, &sHpf,
+                         &sLfoAmp, &sAmpVel, &sKeyTrack, &sFilterVel })
             s->setTime (0.015f, chunkRate);
         bend.setTime (0.005f, chunkRate);
         lfoSmooth.setCutoff (300.0f, osRate);
@@ -375,6 +446,10 @@ namespace dsp
             sEnvAmt.reset (p.filterEnv);
             sLfoFilter.reset (targetLfoFilter);
             sHpf.reset (p.hpf);
+            sLfoAmp.reset (p.lfoAmp);
+            sAmpVel.reset (p.ampVel);
+            sKeyTrack.reset (p.keyTrack);
+            sFilterVel.reset (p.filterVel);
             firstChunk = false;
         }
 
@@ -416,10 +491,14 @@ namespace dsp
         chunk.filterMode = p.filterMode;
         chunk.ladderK = 4.15f * reso;
         chunk.svfK = 2.0f * (1.0f - 0.985f * reso);
-        chunk.keyTrack = p.keyTrack;
-        chunk.filterVelOct = p.filterVel * 3.0f;
-        chunk.lfoAmp = p.lfoAmp;
-        chunk.ampVel = p.ampVel;
+        chunk.keyTrack = sKeyTrack.process (p.keyTrack);
+        chunk.filterVelOct = sFilterVel.process (p.filterVel) * 3.0f;
+        chunk.lfoAmp = sLfoAmp.process (p.lfoAmp);
+        chunk.ampVel = sAmpVel.process (p.ampVel);
+        chunk.noiseScale = 1.4f * std::sqrt (osRate / 96000.0f);
+        chunk.copyGainCoef = 1.0f - std::exp (-1.0f / (0.004f * osRate));
+        chunk.modeFadeStep = 1.0f / (0.01f * osRate);
+        chunk.wanderCoef = 1.0f - std::exp (-12.0f / osRate);
         chunk.pitchEnvSemis = p.pEnvAmount;
         chunk.vintage = juce::jlimit (0.0f, 1.0f, p.vintage + 0.5f * p.macroCharacter);
 

@@ -23,6 +23,8 @@ namespace dsp
         stepIndex = 0;
         patternIndex = 0;
         internalBeat = 0.0;
+        clockEnd = 0.0;
+        lastStepClock = -1.0e9;
         currentNote.store (-1);
     }
 
@@ -31,6 +33,14 @@ namespace dsp
         // Every second step is pushed later by the swing amount
         const auto swingOffset = (index % 2 != 0) ? (double) swing * 0.4 * stepBeats : 0.0;
         return origin + (double) index * stepBeats + swingOffset;
+    }
+
+    void Arpeggiator::lineUpWithSong (double beat, double stepBeats, double tolerance, float swing)
+    {
+        // The next step on the song's grid; one due up to `tolerance` beats ago still counts
+        origin = 0.0;
+        stepIndex = (long) std::ceil ((beat - tolerance) / stepBeats - 1.0e-6);
+        nextStepBeat = stepTime (stepIndex, stepBeats, swing);
     }
 
     void Arpeggiator::buildPattern (const EngineParams& p)
@@ -67,6 +77,8 @@ namespace dsp
         const auto hostPlaying = tempo.isPlaying;
         const auto startBeat = hostPlaying ? tempo.ppqAtBlockStart : internalBeat;
         const auto stepBeats = Params::arpRateBeats (p.arpRate);
+        blockInternalBeat = internalBeat;
+        blockBeatsPerSample = beatsPerSample;
         output.clear();
 
         // Switched off: stop the arp note and let everything through from now on
@@ -88,6 +100,8 @@ namespace dsp
                 const auto m = metadata.getMessage();
                 if (m.isNoteOn())
                     physical.push_back ({ m.getNoteNumber(), m.getFloatVelocity() });
+                else if (m.isAllNotesOff() || m.isAllSoundOff())
+                    physical.clear();
                 else if (m.isNoteOff())
                     physical.erase (std::remove_if (physical.begin(), physical.end(),
                                                     [&] (const Held& h) { return h.note == m.getNoteNumber(); }),
@@ -95,6 +109,7 @@ namespace dsp
                 output.addEvent (m, metadata.samplePosition);
             }
             internalBeat += numSamples * beatsPerSample;
+            clockEnd = startBeat + numSamples * beatsPerSample;
             midi.swapWith (output);
             return;
         }
@@ -120,22 +135,24 @@ namespace dsp
             currentNote.store (-1);
         }
 
-        // The song started or stopped: line the grid up with the new clock
-        if (running && hostPlaying != wasHostPlaying)
+        // The song started, stopped, or jumped (a loop, or a click on the timeline):
+        // line the grid up with the new clock
+        const auto jumped = hostPlaying && wasHostPlaying && std::abs (startBeat - clockEnd) > 0.01;
+        if (running && (hostPlaying != wasHostPlaying || jumped))
         {
+            // The note that's sounding keeps the rest of its length, on the new clock
+            if (noteOn >= 0)
+                noteOffBeat = startBeat + std::max (0.0, noteOffBeat - clockEnd);
+
             if (hostPlaying)
-            {
-                origin = 0.0;
-                stepIndex = (long) std::ceil (startBeat / stepBeats - 1.0e-6);
-            }
+                lineUpWithSong (startBeat, stepBeats, beatsPerSample, p.arpSwing);
             else
             {
-                origin = startBeat;
+                // Stopped: carry on with our own clock, one step after the last note
+                origin = std::max (startBeat, lastStepClock + stepBeats);
                 stepIndex = 0;
+                nextStepBeat = stepTime (stepIndex, stepBeats, p.arpSwing);
             }
-            nextStepBeat = stepTime (stepIndex, stepBeats, p.arpSwing);
-            if (noteOn >= 0)
-                noteOffBeat = std::min (noteOffBeat, startBeat);
         }
         wasHostPlaying = hostPlaying;
 
@@ -143,16 +160,13 @@ namespace dsp
         if (running && std::abs (stepBeats - lastStepBeats) > 1.0e-9)
         {
             if (hostPlaying)
-            {
-                origin = 0.0;
-                stepIndex = (long) std::ceil (startBeat / stepBeats - 1.0e-6);
-            }
+                lineUpWithSong (startBeat, stepBeats, 0.0, p.arpSwing);
             else
             {
                 origin = startBeat;
                 stepIndex = 0;
+                nextStepBeat = stepTime (stepIndex, stepBeats, p.arpSwing);
             }
-            nextStepBeat = stepTime (stepIndex, stepBeats, p.arpSwing);
         }
         lastStepBeats = stepBeats;
 
@@ -169,6 +183,12 @@ namespace dsp
                 handleNoteOn (m.getNoteNumber(), m.getFloatVelocity(), sample, p.arpHold, hostPlaying, beat, stepBeats);
             else if (m.isNoteOff())
                 handleNoteOff (m.getNoteNumber(), sample, p.arpHold);
+            else if (m.isAllNotesOff() || m.isAllSoundOff())
+            {
+                // The DAW stopped (or someone hit panic): stop everything, held chord included
+                stopAll (sample);
+                output.addEvent (m, sample);
+            }
             else
                 output.addEvent (m, sample);
         }
@@ -176,6 +196,7 @@ namespace dsp
         advanceTo (numSamples, startBeat, beatsPerSample, p);
 
         internalBeat += numSamples * beatsPerSample;
+        clockEnd = startBeat + numSamples * beatsPerSample;
         midi.swapWith (output);
     }
 
@@ -215,6 +236,17 @@ namespace dsp
             }
             nextStepBeat = stepTime (stepIndex, stepBeats, 0.0f);
         }
+    }
+
+    void Arpeggiator::stopAll (int sample)
+    {
+        physical.clear();
+        playing.clear();
+        if (noteOn >= 0)
+            output.addEvent (juce::MidiMessage::noteOff (1, noteOn), sample);
+        noteOn = -1;
+        running = false;
+        currentNote.store (-1);
     }
 
     void Arpeggiator::handleNoteOff (int note, int sample, bool hold)
@@ -294,6 +326,7 @@ namespace dsp
 
             output.addEvent (juce::MidiMessage::noteOn (1, note, juce::jlimit (0.05f, 1.0f, velocity)), sample);
             noteOn = note;
+            lastStepClock = blockInternalBeat + sample * blockBeatsPerSample;
             currentNote.store (note);
             const auto gate = juce::jlimit (0.05, 1.0, (double) p.arpGate);
             // A gate of 100% ties into the next note; otherwise leave a short gap

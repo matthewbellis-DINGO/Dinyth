@@ -29,9 +29,11 @@ namespace dsp
 
         void handleNoteOn (int note, float velocity, int sample, bool hold, bool playing, double beat, double stepBeats);
         void handleNoteOff (int note, int sample, bool hold);
+        void stopAll (int sample);
         void advanceTo (int target, double startBeat, double beatsPerSample, const EngineParams& params);
         void playStep (int sample, double stepBeat, const EngineParams& params, double stepBeats);
         double stepTime (long index, double stepBeats, float swing) const;
+        void lineUpWithSong (double beat, double stepBeats, double tolerance, float swing);
         void buildPattern (const EngineParams& params);
 
         double sampleRate = 48000.0;
@@ -51,6 +53,9 @@ namespace dsp
         double nextStepBeat = 0.0;
         double lastStepBeats = 0.25;
         double internalBeat = 0.0;  // our own clock, for when the song isn't playing
+        double clockEnd = 0.0;      // where the clock we used should be at the start of the next block
+        double lastStepClock = -1.0e9; // when the last note started, on our own clock
+        double blockInternalBeat = 0.0, blockBeatsPerSample = 0.0;
         int lastRandom = -1;
         Random random { 0xa5a5f00du };
         std::atomic<int> currentNote { -1 };

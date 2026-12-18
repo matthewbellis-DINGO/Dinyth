@@ -22,7 +22,7 @@ namespace dsp
         DelayLine line[2];
         OnePoleLowpass tone[2][2];
         float phase1 = 0.0f, phase2 = 0.25f;
-        Smoother wet;
+        Smoother wet, depthSamples; // the depth glides when the mode changes, so it never clicks
         int lastMode = 0;
     };
 
@@ -61,7 +61,8 @@ namespace dsp
         float wowPhase = 0.0f, flutterPhase = 0.0f, flutterPhase2 = 0.0f;
         float randomTarget = 0.0f;
         int randomCountdown = 0;
-        Smoother wet, depthWow, depthFlutter;
+        int toneClock = 0;
+        Smoother wet, depthWow, depthFlutter, ageAmount;
     };
 
     // Echoes locked to the tempo, with optional ping-pong between the left and right

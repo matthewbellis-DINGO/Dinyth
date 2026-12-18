@@ -28,6 +28,10 @@ namespace dsp
         float ampVel = 0.5f;
         float pitchEnvSemis = 0.0f;
         float vintage = 0.0f;
+        float noiseScale = 1.4f;              // keeps the noise the same loudness at any sample rate
+        float copyGainCoef = 0.0f;            // how fast stack copies fade in and out (per sample)
+        float modeFadeStep = 0.0f;            // how fast a filter type switch crossfades (per sample)
+        float wanderCoef = 0.0f;              // how fast the analogue wander moves (per sample)
         float glideCoef = 0.0f;               // 0 = jump straight to the new note
         const float* lfo = nullptr;           // per sample, -1 to 1
         const float* pitchMod = nullptr;      // per sample, semitones (bend and vibrato)
@@ -69,14 +73,24 @@ namespace dsp
         Envelope ampEnv, filterEnv;
         DecayEnvelope pitchEnv;
         OnePoleLowpass noiseTone;
-        Random random;
+        Random random;      // for the analogue wander and the start phases
+        Random noiseSource; // separate, so the noise never changes the other random choices
 
         float velocity = 1.0f;
         float pitch = 60.0f, targetPitch = 60.0f;
         float driftPitch = 0.0f, driftCutoff = 0.0f;
         float copyDrift[4] {};
         float wander = 0.0f, wanderTarget = 0.0f;
-        int wanderCountdown = 0;
+        float wanderTime = 0.0f;     // seconds to the next wander target (the same at any sample rate or buffer size)
+
+        // Stack copies fade in and out when the Stack setting changes mid-note
+        float copyGainLeft[4] {}, copyGainRight[4] {};
+        bool snapCopyGains = true;
+        bool stereoFilters = false;  // once a note goes stereo, it stays stereo
+
+        // Switching the filter type crossfades from the old one to the new one
+        int filterMode = -1, fadeFromMode = 0;
+        float modeFade = 1.0f;
     };
 
     // The synth itself: voices, note handling (poly, mono, legato, glide), the LFO and the
@@ -126,6 +140,7 @@ namespace dsp
 
         // Smoothed copies of the knobs that would click if they jumped
         Smoother sCutoff, sReso, sSaw, sPulse, sSub, sNoise, sWidth, sPwm, sDrive, sEnvAmt, sLfoFilter, sHpf;
+        Smoother sLfoAmp, sAmpVel, sKeyTrack, sFilterVel;
         bool firstChunk = true;
 
         std::unique_ptr<juce::dsp::Oversampling<float>> oversampler;
