@@ -80,6 +80,7 @@ namespace dsp
         OnePoleHighpass lowCut[2];
         Smoother time, wet;
         bool firstBlock = true;
+        bool hasEchoes = false;
     };
 
     // A lush plate reverb, after Jon Dattorro's classic 1997 design ("Effect Design, Part 1")

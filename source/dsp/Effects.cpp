@@ -250,10 +250,16 @@ namespace dsp
         }
         if (! on && wet.value < 0.0001f)
         {
-            for (auto& l : line)
-                l.clear();
+            // Switched off: empty the echoes once, so switching back on starts clean
+            if (hasEchoes)
+            {
+                for (auto& l : line)
+                    l.clear();
+                hasEchoes = false;
+            }
             return;
         }
+        hasEchoes = true;
 
         const auto toneHz = 1500.0f * std::pow (12.0f, toneAmount);
         for (auto& d : damp)

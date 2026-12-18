@@ -15,6 +15,22 @@ namespace render
         float velocity = 0.8f;
     };
 
+    // Pretends to be Waveform with the song playing at a set tempo
+    struct SongPlayHead : juce::AudioPlayHead
+    {
+        double bpm = 124.0, ppq = 0.0;
+        bool playing = true;
+        juce::Optional<PositionInfo> getPosition() const override
+        {
+            PositionInfo info;
+            info.setBpm (bpm);
+            info.setPpqPosition (ppq);
+            info.setIsPlaying (playing);
+            info.setTimeSignature (juce::AudioPlayHead::TimeSignature { 4, 4 });
+            return info;
+        }
+    };
+
     struct Result
     {
         juce::AudioBuffer<float> audio;
@@ -26,8 +42,9 @@ namespace render
 
     // Plays `notes` for `seconds`. `perBlock` (optional) runs before each block.
     inline Result play (PluginProcessor& plugin, const std::vector<Note>& notes, double seconds,
-                        const std::function<void (int block)>& perBlock = {})
+                        const std::function<void (int block)>& perBlock = {}, SongPlayHead* song = nullptr)
     {
+        plugin.setPlayHead (song);
         plugin.setPlayConfigDetails (0, 2, sampleRate, blockSize);
         plugin.prepareToPlay (sampleRate, blockSize);
 
@@ -59,6 +76,8 @@ namespace render
 
             block.setSize (2, length, false, false, true);
             block.clear();
+            if (song != nullptr)
+                song->ppq = (double) start / sampleRate * song->bpm / 60.0;
             plugin.processBlock (block, midi);
 
             for (int ch = 0; ch < 2; ++ch)

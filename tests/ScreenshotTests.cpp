@@ -1,6 +1,7 @@
 #include "helpers/test_helpers.h"
 #include <PluginEditor.h>
 #include <catch2/catch_test_macros.hpp>
+#include <PresetManager.h>
 
 // Opens the editor and checks every page can be drawn.
 // Set DINYTH_SCREENSHOT_DIR to a folder to also save a picture of each page.
@@ -28,4 +29,33 @@ TEST_CASE ("Every page draws", "[editor]")
             }
         }
     });
+}
+
+TEST_CASE ("Pages draw with a preset loaded", "[editor]")
+{
+    const auto folderPath = juce::SystemStats::getEnvironmentVariable ("DINYTH_SCREENSHOT_DIR", {});
+    PluginProcessor plugin;
+    const auto& list = factoryPresets();
+    for (int i = 0; i < (int) list.size(); ++i)
+        if (list[(size_t) i].name == "Icicle Riff")
+            plugin.presets.loadFactory (i);
+
+    auto* editor = dynamic_cast<PluginEditor*> (plugin.createEditorAndMakeActive());
+    REQUIRE (editor != nullptr);
+    editor->setSize (1100, 720);
+    for (int page : { 0, 1 })
+    {
+        editor->showPage (page);
+        auto image = editor->createComponentSnapshot (editor->getLocalBounds(), true, 1.0f);
+        CHECK (image.isValid());
+        if (folderPath.isNotEmpty())
+        {
+            auto file = juce::File (folderPath).getChildFile ("preset-page" + juce::String (page) + ".png");
+            file.deleteFile();
+            juce::FileOutputStream stream (file);
+            juce::PNGImageFormat().writeImageToStream (image, stream);
+        }
+    }
+    plugin.editorBeingDeleted (editor);
+    delete editor;
 }
