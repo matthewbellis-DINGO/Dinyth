@@ -34,7 +34,7 @@ jobs:
           sudo apt-get update
           sudo apt-get install -y ninja-build libasound2-dev libx11-dev libxi-dev libxinerama-dev libxext-dev \
             libxcursor-dev libxrandr-dev libxrender-dev libxcomposite-dev libfreetype6-dev libfontconfig1-dev \
-            libglu1-mesa-dev mesa-common-dev
+            libglu1-mesa-dev mesa-common-dev xvfb
 
       - name: Checkout code
         uses: actions/checkout@v7
@@ -63,7 +63,10 @@ jobs:
 
       - name: Run every test (except CPU timing)
         working-directory: Builds
-        run: ./Tests "~[cpu]" 2>&1 | tee ../test.log
+        # A virtual screen, so the tests that open dialogs run too
+        run: |
+          set -o pipefail
+          xvfb-run -a ./Tests "~[cpu]" 2>&1 | tee ../test.log
 
       - name: Show errors
         if: failure()

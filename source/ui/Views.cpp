@@ -10,6 +10,9 @@ Scope::Scope (PluginProcessor& p) : processor (p)
 
 void Scope::timerCallback()
 {
+    // Only while it's on screen (its page is open and the window is showing)
+    if (! isShowing())
+        return;
     processor.copyScope (samples);
     repaint();
 }

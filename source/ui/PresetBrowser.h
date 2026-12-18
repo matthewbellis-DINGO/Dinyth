@@ -40,7 +40,8 @@ private:
     PresetManager& presets;
     std::vector<PresetManager::Entry> all, shown;
     juce::StringArray categoryNames;
-    juce::String category, lastName;
+    juce::String category;
+    int lastVersion = -1;
     int ticks = 0;
     juce::Time folderChanged;
     bool folderExisted = false;

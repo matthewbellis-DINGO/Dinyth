@@ -20,7 +20,11 @@ public:
     bool isBusesLayoutSupported (const BusesLayout& layouts) const override;
 
     void processBlock (juce::AudioBuffer<float>&, juce::MidiBuffer&) override;
+    // Bypassed: silence. Coming back, everything from before is let go (keys and the pedal may
+    // have been released while we weren't listening) and old echoes are forgotten.
+    void processBlockBypassed (juce::AudioBuffer<float>&, juce::MidiBuffer&) override;
     using AudioProcessor::processBlock;
+    using AudioProcessor::processBlockBypassed;
 
     juce::AudioProcessorEditor* createEditor() override;
     bool hasEditor() const override;
@@ -47,7 +51,11 @@ public:
     PresetManager presets { apvts };
 
     // The on-screen keyboard plays through this
+    // The on-screen keyboard. Its state lives on the screen's thread; clicks reach the audio
+    // thread through a lock-free queue, and the host's notes come back the same way to light
+    // up the keys (call updateKeyboardDisplay from the screen's timer)
     juce::MidiKeyboardState keyboardState;
+    void updateKeyboardDisplay();
 
     // Call after any change that isn't a setting (loading a file, an edit...): tells the DAW
     // there's something new to save. Without it the DAW can close the project without saving.
@@ -65,12 +73,58 @@ public:
     // The most the safety limiter had to turn the sound down since the last call (dB)
     float takeLimiterReductionDb() { return limiterReductionDb.exchange (0.0f); }
 
+    // The level that makes a sound as loud as the factory sounds (used by Random)
+    static float measureLevel (const PresetManager::Values& values);
+
     // Fills `p` from the settings (public so the tests can use it)
     void readParams (EngineParams& p) const;
     // The settings the last block used (for tests)
     const EngineParams& getLastParamsForTests() const { return params; }
+    // Tests compare the sound with and without the idle sleep: it must never change what you hear
+    void setSleepAllowedForTests (bool allowed) { sleepAllowed = allowed; }
+    bool isSleepingForTests() const { return sleeping; }
 
 private:
+    struct KeyEvent
+    {
+        int note = 0;
+        float velocity = 0.0f; // 0 = let go
+    };
+    struct KeyQueue // one writer thread, one reader thread, never blocks
+    {
+        static constexpr int size = 512;
+        juce::AbstractFifo fifo { size };
+        std::array<KeyEvent, size> events;
+        bool push (KeyEvent e)
+        {
+            const auto scope = fifo.write (1);
+            if (scope.blockSize1 + scope.blockSize2 < 1)
+                return false;
+            events[(size_t) (scope.blockSize1 > 0 ? scope.startIndex1 : scope.startIndex2)] = e;
+            return true;
+        }
+        template <typename F>
+        void popAll (F&& f)
+        {
+            const auto scope = fifo.read (fifo.getNumReady());
+            for (int i = 0; i < scope.blockSize1; ++i)
+                f (events[(size_t) (scope.startIndex1 + i)]);
+            for (int i = 0; i < scope.blockSize2; ++i)
+                f (events[(size_t) (scope.startIndex2 + i)]);
+        }
+    };
+    struct KeyboardListener : juce::MidiKeyboardState::Listener
+    {
+        explicit KeyboardListener (PluginProcessor& p) : owner (p) {}
+        void handleNoteOn (juce::MidiKeyboardState*, int, int note, float velocity) override;
+        void handleNoteOff (juce::MidiKeyboardState*, int, int note, float) override;
+        PluginProcessor& owner;
+    };
+    KeyQueue screenToAudio, audioToScreen;
+    KeyboardListener keyboardListener { *this };
+    bool showingHostNotes = false; // set while the screen copies the host's notes onto the keys
+    std::atomic<bool> displayMissedNotes { false };
+
     struct RawParams;
     std::unique_ptr<RawParams> raw;
 
@@ -80,6 +134,10 @@ private:
     EngineParams params, fresh;
     int quietSamples = 0;   // how long the output has been silent with nothing playing
     bool sleeping = false;
+    bool hostWasPlaying = false;
+    bool resumingFromBypass = false;
+    double hostPpqEnd = 0.0; // where the song had got to at the end of the last block it played
+    bool sleepAllowed = true;
     juce::AudioBuffer<float> work;
     juce::MidiBuffer pendingMidi; // notes that came in a block with no samples, played at the start of the next
     juce::MidiBuffer incoming;    // this block's MIDI: pending + host + on-screen keyboard (ours, never the host's)

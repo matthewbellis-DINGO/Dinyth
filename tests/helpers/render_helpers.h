@@ -1,4 +1,5 @@
 #pragma once
+#include <LevelMeter.h>
 #include <PluginProcessor.h>
 #include <functional>
 
@@ -102,14 +103,14 @@ namespace render
         return result;
     }
 
-    // A short phrase that shows off a sound: a chord, a little tune and a low note
+    // A short phrase that shows off a sound: a chord, a little tune and a low note (the same
+    // one the plugin uses to measure Random sounds)
     inline std::vector<Note> phrase()
     {
-        return {
-            { 0.0, 1.4, 48 }, { 0.0, 1.4, 52 }, { 0.0, 1.4, 55 }, { 0.0, 1.4, 59 },
-            { 1.6, 0.22, 60 }, { 1.85, 0.22, 63 }, { 2.1, 0.22, 67 }, { 2.35, 0.5, 70, 1.0f },
-            { 3.0, 0.9, 36, 0.9f },
-        };
+        std::vector<Note> notes;
+        for (auto& n : LevelMeter::phrase())
+            notes.push_back ({ n.start, n.length, n.note, n.velocity });
+        return notes;
     }
 
     inline void writeWav (const juce::AudioBuffer<float>& audio, const juce::File& file)

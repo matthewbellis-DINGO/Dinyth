@@ -75,3 +75,20 @@ TEST_CASE ("Two Dinyth windows open at once both keep their look", "[editor]")
     b.editorBeingDeleted (editorB);
     delete editorB;
 }
+
+TEST_CASE ("Closing the window while the Save box is open is safe", "[editor]")
+{
+    // The Save box tells Dinyth it was closed a moment later, after the window it belonged to
+    // may already be gone. That message must not touch the old window. (Sanitizer builds catch
+    // it if it does; they run this under a virtual screen.)
+    if (juce::Desktop::getInstance().getDisplays().getPrimaryDisplay() == nullptr)
+        SKIP ("Needs a screen (CI runs it under Xvfb)");
+    PluginProcessor plugin;
+    auto* editor = dynamic_cast<PluginEditor*> (plugin.createEditorAndMakeActive());
+    REQUIRE (editor != nullptr);
+    editor->openSaveBoxForTests();
+    plugin.editorBeingDeleted (editor);
+    delete editor;
+    juce::MessageManager::getInstance()->runDispatchLoopUntil (300); // the "closed" message arrives now
+    SUCCEED();
+}

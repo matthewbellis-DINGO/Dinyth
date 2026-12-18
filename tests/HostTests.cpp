@@ -143,7 +143,14 @@ TEST_CASE ("The audio thread never allocates memory", "[host][realtime]")
             song.playing = block < 330;
             song.ppq = block * 512.0 / 48000.0 * song.bpm / 60.0;
 
-            processCounting (plugin, buffer, midi); // from the very first block
+            if (block == 340 || block == 341) // the host bypasses Dinyth for a moment
+            {
+                countingHere = true;
+                plugin.processBlockBypassed (buffer, midi);
+                countingHere = false;
+                continue;
+            }
+            processCounting (plugin, buffer, midi); // from the very first block (and back from the bypass)
         }
         const auto made = allocationsWhileProcessing.load() - before;
         if (made > 0 && where.isEmpty())
@@ -660,4 +667,314 @@ TEST_CASE ("Chaos: random playing, knobs and host behaviour never break it", "[h
         CHECK (plugin.getActiveVoices() == 0);
         CHECK (tail < 0.0001f);
     }
+}
+
+TEST_CASE ("Sleeping when idle never changes what you hear", "[host][sound]")
+{
+    // Each case is played twice: as normal, and with the idle sleep switched off. The two must
+    // match exactly. Slow echoes are the hard part: the gap between them can be longer than the
+    // second of silence that lets Dinyth sleep. (Vintage drift is off: it wanders with time, and
+    // stands still while asleep, which you can't hear but would spoil the comparison.)
+    struct Case
+    {
+        const char* name;
+        std::vector<std::pair<const char*, float>> settings;
+        std::vector<render::Note> notes;
+        double seconds, bpm;
+    };
+    const Case cases[] = {
+        { "1/2 delay at 60 BPM, short notes",
+          { { Params::ID::delayOn, 1.0f }, { Params::ID::delayTime, 7.0f }, { Params::ID::delayFeedback, 0.6f },
+            { Params::ID::delayMix, 0.6f }, { Params::ID::aRelease, 0.01f } },
+          { { 0.0, 0.08, 60 }, { 7.0, 0.08, 72 } }, 12.0, 60.0 },
+        { "1/4 delay at 30 BPM, long feedback",
+          { { Params::ID::delayOn, 1.0f }, { Params::ID::delayTime, 5.0f }, { Params::ID::delayFeedback, 0.85f },
+            { Params::ID::aRelease, 0.01f } },
+          { { 0.0, 0.05, 64 }, { 9.0, 0.05, 67 } }, 14.0, 30.0 },
+        { "Biggest reverb",
+          { { Params::ID::reverbOn, 1.0f }, { Params::ID::reverbSize, 1.0f }, { Params::ID::reverbMix, 0.7f },
+            { Params::ID::reverbPreDelay, 200.0f }, { Params::ID::aRelease, 0.01f } },
+          { { 0.0, 0.05, 60 }, { 6.0, 0.05, 62 } }, 10.0, 120.0 },
+        { "Short delay, asleep before the next note",
+          { { Params::ID::delayOn, 1.0f }, { Params::ID::delayTime, 0.0f }, { Params::ID::delayFeedback, 0.3f },
+            { Params::ID::reverbOn, 1.0f }, { Params::ID::reverbSize, 0.2f }, { Params::ID::aRelease, 0.01f } },
+          { { 0.0, 0.1, 60 }, { 15.0, 0.3, 64 } }, 17.0, 120.0 },
+        { "Pump and arp with the song stopped",
+          { { Params::ID::pumpOn, 1.0f }, { Params::ID::arpOn, 1.0f }, { Params::ID::aRelease, 0.01f } },
+          { { 0.0, 1.0, 60 }, { 4.0, 1.0, 64 } }, 7.0, 120.0 },
+    };
+    int sleptCases = 0;
+    for (auto& c : cases)
+    {
+        juce::AudioBuffer<float> takes[2];
+        bool slept = false;
+        for (int run = 0; run < 2; ++run)
+        {
+            PluginProcessor plugin;
+            render::setParam (plugin, Params::ID::vintage, 0.0f);
+            for (auto [id, v] : c.settings)
+                render::setParam (plugin, id, v);
+            plugin.setSleepAllowedForTests (run == 0);
+            render::SongPlayHead song;
+            song.bpm = c.bpm;
+            song.playing = false;
+            auto r = render::play (plugin, c.notes, c.seconds, [&] (int) { slept = slept || plugin.isSleepingForTests(); }, &song);
+            takes[run] = r.audio;
+        }
+        float worst = 0.0f;
+        double worstAt = 0.0;
+        for (int ch = 0; ch < 2; ++ch)
+            for (int i = 0; i < takes[0].getNumSamples(); ++i)
+            {
+                const auto d = std::abs (takes[0].getSample (ch, i) - takes[1].getSample (ch, i));
+                if (d > worst)
+                {
+                    worst = d;
+                    worstAt = i / render::sampleRate;
+                }
+            }
+        std::printf ("[host] sleep vs no sleep, %-36s biggest difference %.1f dB (at %.2f s)%s\n", c.name,
+                     20.0 * std::log10 (worst + 1.0e-12), worstAt, slept ? "" : " (never slept)");
+        INFO (c.name << ": differs by " << worst << " at " << worstAt << " s");
+        CHECK (worst < 1.0e-5f);
+        sleptCases += slept ? 1 : 0;
+    }
+    CHECK (sleptCases >= 2); // the comparison means something only if it really slept and woke
+}
+
+TEST_CASE ("Bypassing Dinyth never leaves a note stuck", "[host]")
+{
+    auto start = [] (PluginProcessor& plugin) {
+        plugin.setPlayConfigDetails (0, 2, 48000.0, 512);
+        plugin.prepareToPlay (48000.0, 512);
+    };
+    juce::AudioBuffer<float> buffer (2, 512);
+    juce::MidiBuffer midi;
+
+    SECTION ("A key let go while bypassed")
+    {
+        PluginProcessor plugin;
+        render::setParam (plugin, Params::ID::delayOn, 1.0f);
+        start (plugin);
+        midi.addEvent (juce::MidiMessage::noteOn (1, 60, 0.8f), 0);
+        plugin.processBlock (buffer, midi);
+        midi.clear();
+        midi.addEvent (juce::MidiMessage::noteOff (1, 60), 0);
+        buffer.clear();
+        plugin.processBlockBypassed (buffer, midi); // the host bypasses Dinyth just as the key is let go
+        CHECK (buffer.getMagnitude (0, 512) < 1.0e-9f); // bypassed: silent (it's an instrument)
+        midi.clear();
+        for (int b = 0; b < 400; ++b) // 4 s after switching back on
+        {
+            buffer.clear();
+            plugin.processBlock (buffer, midi);
+        }
+        CHECK (plugin.getActiveVoices() == 0);
+        CHECK (buffer.getMagnitude (0, 512) < 1.0e-5f);
+    }
+
+    SECTION ("The sustain pedal let go while bypassed")
+    {
+        PluginProcessor plugin;
+        start (plugin);
+        midi.addEvent (juce::MidiMessage::controllerEvent (1, 64, 127), 0);
+        midi.addEvent (juce::MidiMessage::noteOn (1, 60, 0.8f), 0);
+        midi.addEvent (juce::MidiMessage::noteOff (1, 60), 100);
+        plugin.processBlock (buffer, midi);
+        midi.clear();
+        midi.addEvent (juce::MidiMessage::controllerEvent (1, 64, 0), 0);
+        plugin.processBlockBypassed (buffer, midi);
+        midi.clear();
+        for (int b = 0; b < 400; ++b)
+        {
+            buffer.clear();
+            plugin.processBlock (buffer, midi);
+        }
+        CHECK (plugin.getActiveVoices() == 0);
+    }
+
+    SECTION ("No old echoes come back after the bypass")
+    {
+        PluginProcessor plugin;
+        render::setParam (plugin, Params::ID::delayOn, 1.0f);
+        render::setParam (plugin, Params::ID::delayFeedback, 0.8f);
+        render::setParam (plugin, Params::ID::aRelease, 0.01f);
+        start (plugin);
+        midi.addEvent (juce::MidiMessage::noteOn (1, 60, 0.8f), 0);
+        midi.addEvent (juce::MidiMessage::noteOff (1, 60), 400);
+        plugin.processBlock (buffer, midi);
+        midi.clear();
+        for (int b = 0; b < 10; ++b)
+            plugin.processBlockBypassed (buffer, midi);
+        float loudest = 0.0f;
+        for (int b = 0; b < 200; ++b) // 2 s back on, no notes: nothing from before may play
+        {
+            buffer.clear();
+            plugin.processBlock (buffer, midi);
+            loudest = std::max (loudest, buffer.getMagnitude (0, 512));
+        }
+        CHECK (loudest < 1.0e-4f);
+    }
+}
+
+TEST_CASE ("A bad number (NaN or infinity) never gets stuck in the sound", "[host]")
+{
+    const auto nan = std::numeric_limits<float>::quiet_NaN();
+
+    SECTION ("A host that sends a setting as NaN")
+    {
+        PluginProcessor plugin;
+        plugin.apvts.getRawParameterValue (Params::ID::cutoff)->store (nan);
+        plugin.apvts.getRawParameterValue (Params::ID::delayFeedback)->store (std::numeric_limits<float>::infinity());
+        auto r = render::play (plugin, { { 0.0, 0.5, 60 } }, 1.0);
+        CHECK (r.finite);
+        CHECK (r.peak > 0.01f);
+    }
+
+    SECTION ("A NaN that gets into the effects is cleared at once")
+    {
+        dsp::FxChain fx;
+        fx.prepare (48000.0, 512);
+        EngineParams p;
+        p.delayOn = p.reverbOn = p.phaserOn = p.tapeOn = true;
+        p.chorusMode = 1;
+        TempoInfo tempo;
+        std::vector<float> l (512, 0.1f), r (512, 0.1f);
+        l[100] = nan;
+        fx.process (l.data(), r.data(), 512, p, tempo);
+        bool finite = true;
+        float loudest = 0.0f;
+        for (int b = 0; b < 400; ++b) // 4 s of silence after it
+        {
+            std::fill (l.begin(), l.end(), 0.0f);
+            std::fill (r.begin(), r.end(), 0.0f);
+            fx.process (l.data(), r.data(), 512, p, tempo);
+            for (int i = 0; i < 512; ++i)
+            {
+                finite = finite && std::isfinite (l[(size_t) i]) && std::isfinite (r[(size_t) i]);
+                if (b > 0)
+                    loudest = std::max (loudest, std::abs (l[(size_t) i]));
+            }
+        }
+        CHECK (finite);
+        CHECK (loudest < 1.0e-3f);
+    }
+
+    SECTION ("A voice that goes bad stops, and the next note plays")
+    {
+        dsp::SynthEngine engine;
+        engine.prepare (48000.0, 512);
+        EngineParams p;
+        TempoInfo tempo;
+        juce::AudioBuffer<float> buffer (2, 512);
+        juce::MidiBuffer midi;
+        midi.addEvent (juce::MidiMessage::noteOn (1, 60, 0.8f), 0);
+        p.cutoff = nan;
+        buffer.clear();
+        engine.process (buffer, midi, p, tempo);
+        CHECK (std::isfinite (buffer.getSample (0, 300)));
+        CHECK (std::isfinite (buffer.getRMSLevel (0, 0, 512)));
+        CHECK (engine.activeVoiceCount() == 0);
+
+        p.cutoff = 2000.0f;
+        midi.clear();
+        midi.addEvent (juce::MidiMessage::noteOn (1, 64, 0.8f), 0);
+        float loudest = 0.0f;
+        bool finite = true;
+        for (int b = 0; b < 20; ++b)
+        {
+            buffer.clear();
+            engine.process (buffer, midi, p, tempo);
+            midi.clear();
+            loudest = std::max (loudest, buffer.getMagnitude (0, 0, 512));
+            finite = finite && std::isfinite (buffer.getRMSLevel (0, 0, 512));
+        }
+        CHECK (finite);
+        CHECK (loudest > 0.01f);
+    }
+}
+
+TEST_CASE ("Reopening a project loads all at once, never half old and half new", "[host][state]")
+{
+    // The host can restore a project while audio runs. Stop the restore half-way (a setting
+    // changing tells us we're in the middle) and run a block there: old sound or new, never a mix.
+    PluginProcessor plugin;
+    plugin.setPlayConfigDetails (0, 2, 48000.0, 512);
+    plugin.prepareToPlay (48000.0, 512);
+    juce::AudioBuffer<float> buffer (2, 512);
+    juce::MidiBuffer midi;
+    int sunset = -1, acid = -1;
+    for (int i = 0; i < (int) factoryPresets().size(); ++i)
+    {
+        if (factoryPresets()[(size_t) i].name == "Sunset Strings")
+            sunset = i;
+        if (factoryPresets()[(size_t) i].name == "Acid Line")
+            acid = i;
+    }
+    REQUIRE ((sunset >= 0 && acid >= 0));
+    plugin.presets.loadFactory (sunset);
+    juce::MemoryBlock saved;
+    plugin.getStateInformation (saved);
+
+    plugin.presets.loadFactory (acid);
+    plugin.processBlock (buffer, midi);
+    const auto before = plugin.getLastParamsForTests();
+
+    struct Interrupt : juce::AudioProcessorValueTreeState::Listener
+    {
+        std::function<void()> f;
+        void parameterChanged (const juce::String&, float) override { f(); }
+    } interrupt;
+    int calls = 0;
+    interrupt.f = [&] {
+        if (++calls == 1)
+            plugin.processBlock (buffer, midi);
+    };
+    plugin.apvts.addParameterListener (Params::ID::cutoff, &interrupt);
+    plugin.setStateInformation (saved.getData(), (int) saved.getSize());
+    plugin.apvts.removeParameterListener (Params::ID::cutoff, &interrupt);
+    const auto during = plugin.getLastParamsForTests();
+    plugin.processBlock (buffer, midi);
+    const auto after = plugin.getLastParamsForTests();
+    REQUIRE (calls >= 1);
+    const auto same = [] (const EngineParams& a, const EngineParams& b) {
+        return juce::approximatelyEqual (a.cutoff, b.cutoff) && a.octave == b.octave && a.voiceMode == b.voiceMode
+               && juce::approximatelyEqual (a.aAttack, b.aAttack) && juce::approximatelyEqual (a.presetLevelDb, b.presetLevelDb)
+               && a.chorusMode == b.chorusMode && juce::approximatelyEqual (a.resonance, b.resonance);
+    };
+    CHECK ((same (during, before) || same (during, after)));
+    CHECK (! same (before, after));
+}
+
+TEST_CASE ("The on-screen keyboard plays without the audio thread waiting on the screen", "[host][realtime]")
+{
+    // Keys clicked on screen reach the sound through a lock-free queue (the audio thread must
+    // never wait for the screen), and notes from the host light up the keys the same way back
+    PluginProcessor plugin;
+    plugin.setPlayConfigDetails (0, 2, 48000.0, 512);
+    plugin.prepareToPlay (48000.0, 512);
+    juce::AudioBuffer<float> buffer (2, 512);
+    juce::MidiBuffer midi;
+
+    plugin.keyboardState.noteOn (1, 64, 0.8f); // a click on screen (this thread is "the screen")
+    plugin.processBlock (buffer, midi);
+    CHECK (plugin.getActiveVoices() == 1);
+    plugin.keyboardState.noteOff (1, 64, 0.0f);
+    for (int b = 0; b < 200; ++b)
+        plugin.processBlock (buffer, midi);
+    CHECK (plugin.getActiveVoices() == 0);
+
+    // A note from the host shows on the keys once the screen catches up
+    midi.addEvent (juce::MidiMessage::noteOn (1, 60, 0.8f), 10);
+    plugin.processBlock (buffer, midi);
+    midi.clear();
+    plugin.updateKeyboardDisplay();
+    CHECK (plugin.keyboardState.isNoteOn (1, 60));
+    // ...and it doesn't come back round as a second note
+    plugin.processBlock (buffer, midi);
+    CHECK (plugin.getActiveVoices() == 1);
+    midi.addEvent (juce::MidiMessage::noteOff (1, 60), 0);
+    plugin.processBlock (buffer, midi);
+    plugin.updateKeyboardDisplay();
+    CHECK (! plugin.keyboardState.isNoteOn (1, 60));
 }

@@ -90,10 +90,54 @@ void PresetManager::applyAll (const std::vector<std::pair<juce::String, float>>&
     changeSequence.fetch_add (1, std::memory_order_acq_rel); // even again: take the new settings
 }
 
+void PresetManager::setCurrent (const juce::String& name, int factoryIndex, const juce::File& file)
+{
+    {
+        const juce::SpinLock::ScopedLockType lock (currentLock);
+        currentName = name;
+        currentFactory = factoryIndex;
+        currentFile = file;
+    }
+    currentVersion.fetch_add (1);
+}
+
+juce::String PresetManager::getCurrentName() const
+{
+    const juce::SpinLock::ScopedLockType lock (currentLock);
+    return currentName;
+}
+
+bool PresetManager::isCurrent (const Entry& e) const
+{
+    const juce::SpinLock::ScopedLockType lock (currentLock);
+    if (e.factoryIndex >= 0)
+        return e.factoryIndex == currentFactory;
+    return currentFactory == -1 && e.file == currentFile;
+}
+
+bool PresetManager::currentIsUser() const
+{
+    const juce::SpinLock::ScopedLockType lock (currentLock);
+    return currentFactory == -1;
+}
+
+void PresetManager::setCurrentFromProject (const juce::String& name, bool isUser)
+{
+    if (! isUser)
+        for (int i = 0; i < (int) factoryPresets().size(); ++i)
+            if (factoryPresets()[(size_t) i].name == name)
+            {
+                setCurrent (name, i, {});
+                return;
+            }
+    const auto file = userFileFor (name);
+    setCurrent (name, file.existsAsFile() ? -1 : notInList, file.existsAsFile() ? file : juce::File());
+}
+
 void PresetManager::loadInit()
 {
     resetToDefaults();
-    currentName = "Init";
+    setCurrent ("Init", 0, {});
 }
 
 void PresetManager::loadFactory (int index)
@@ -103,7 +147,7 @@ void PresetManager::loadFactory (int index)
         return;
 
     applyAll (factory[(size_t) index].values, factory[(size_t) index].levelDb);
-    currentName = factory[(size_t) index].name;
+    setCurrent (factory[(size_t) index].name, index, {});
 }
 
 bool PresetManager::loadUserFile (const juce::File& file)
@@ -122,7 +166,7 @@ bool PresetManager::loadUserFile (const juce::File& file)
     }
     // Presets saved before levels existed kept their level in Volume
     applyAll (values, xml->hasAttribute ("level") ? (float) xml->getDoubleAttribute ("level") : oldStyleVolume);
-    currentName = file.getFileNameWithoutExtension();
+    setCurrent (file.getFileNameWithoutExtension(), -1, file);
     return true;
 }
 
@@ -154,7 +198,7 @@ bool PresetManager::saveUser (const juce::String& rawName)
         return false;
     if (! xml.writeTo (userFileFor (name)))
         return false;
-    currentName = name;
+    setCurrent (name, -1, userFileFor (name));
     return true;
 }
 
@@ -174,7 +218,7 @@ void PresetManager::step (int direction)
 
     int index = -1;
     for (int i = 0; i < (int) list.size(); ++i)
-        if (list[(size_t) i].name == currentName)
+        if (isCurrent (list[(size_t) i]))
             index = i;
 
     const auto count = (int) list.size();
@@ -310,6 +354,6 @@ void PresetManager::randomise()
     }
 
     batch = nullptr;
-    applyAll (values, initLevelDb());
-    currentName = "Random " + juce::String (random.nextInt ({ 100, 1000 }));
+    applyAll (values, measureLevel ? measureLevel (values) : initLevelDb());
+    setCurrent ("Random " + juce::String (random.nextInt ({ 100, 1000 })), notInList, {});
 }

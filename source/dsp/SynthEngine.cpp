@@ -71,8 +71,52 @@ namespace dsp
         sustained = false;
     }
 
+    void Voice::steal (int newNote, float newVelocity, float glideFrom, int stack, int fadeSamples)
+    {
+        if (! isActive())
+        {
+            start (newNote, newVelocity, glideFrom, true, true, stack, true);
+            return;
+        }
+        if (stealLeft <= 0) // (a second steal during the fade just changes which note comes next)
+        {
+            stealLength = std::max (1, fadeSamples);
+            stealLeft = stealLength;
+        }
+        pendingNote = newNote;
+        pendingVelocity = newVelocity;
+        pendingGlide = glideFrom;
+        pendingStack = stack;
+        // From now on this voice answers to the new note (its key, the pedal)
+        note = newNote;
+        keyDown = true;
+        sustained = false;
+    }
+
+    void Voice::startStolenNote()
+    {
+        stealLeft = 0;
+        const auto wasKeyDown = keyDown, wasSustained = sustained;
+        kill(); // silent now: the new note starts from nothing, like on a free voice
+        start (pendingNote, pendingVelocity, pendingGlide, true, true, pendingStack, true);
+        // The key (or the pedal) may have let go during the fade
+        if (! wasKeyDown && ! wasSustained)
+            release();
+        else if (! wasKeyDown)
+        {
+            keyDown = false;
+            sustained = true;
+        }
+    }
+
     void Voice::release()
     {
+        if (stealLeft > 0) // fading for a steal: the new note will start and then let go
+        {
+            keyDown = false;
+            sustained = false;
+            return;
+        }
         keyDown = false;
         sustained = false;
         ampEnv.noteOff();
@@ -81,6 +125,7 @@ namespace dsp
 
     void Voice::fadeOut()
     {
+        stealLeft = 0; // a steal in progress is called off: everything stops
         release();
         fastFade = true;
         note = -1;
@@ -88,6 +133,7 @@ namespace dsp
 
     void Voice::kill()
     {
+        stealLeft = 0;
         ampEnv.kill();
         filterEnv.kill();
         keyDown = false;
@@ -105,7 +151,7 @@ namespace dsp
         return std::tan (std::min (x, 1.5f));
     }
 
-    void Voice::render (float* left, float* right, int numSamples, const VoiceChunk& c)
+    void Voice::render (float* left, float* right, int numSamples, const VoiceChunk& c, int from)
     {
         // Take the envelope times from the engine, keeping where each envelope is
         ampEnv.attackCoef = c.ampTemplate.attackCoef;
@@ -186,7 +232,7 @@ namespace dsp
         const auto maxCutoff = std::min (20000.0f, 0.42f * c.sampleRate);
         const auto invRate = 1.0f / c.sampleRate;
 
-        for (int i = 0; i < numSamples; ++i)
+        for (int i = from; i < numSamples; ++i)
         {
             // Slow analogue wander
             wanderTime -= invRate;
@@ -267,8 +313,29 @@ namespace dsp
             const auto ampVel = c.ampVel.at (i);
             const auto velocityGain = 1.0f - ampVel + ampVel * velocityCurve;
             const auto amp = ampEnv.process() * velocityGain * (1.0f - c.lfoAmp.at (i) * 0.5f * (1.0f - lfoValue));
-            left[i] += yl * amp;
-            right[i] += yr * amp;
+            auto stealGain = 1.0f;
+            if (stealLeft > 0) // fading out for a steal
+            {
+                stealGain = (float) stealLeft / (float) stealLength;
+                stealGain *= stealGain; // a quick curve down, no corner at the end
+                --stealLeft; // at 0, renderVoices starts the new note right here
+            }
+            const auto outLeft = yl * amp * stealGain, outRight = yr * amp * stealGain;
+            // A voice that has gone bad (NaN or infinity) stops now and adds nothing, rather than
+            // poisoning everything after it
+            if (! (std::isfinite (outLeft) && std::isfinite (outRight)))
+            {
+                kill();
+                for (auto& f : ladder)
+                    f.reset();
+                for (auto& f : svf)
+                    f.reset();
+                noiseTone.reset();
+                velocityNow = velocityCurve = 1.0f;
+                return;
+            }
+            left[i] += outLeft;
+            right[i] += outRight;
         }
     }
 
@@ -280,6 +347,7 @@ namespace dsp
         osFactor = 1 << osOrder;
         chunkSize = 16 * osFactor;
         osRate = (float) (sampleRate * osFactor);
+        stealFadeSamples = (int) std::lround (0.003 * osRate);
         maxBlock = 512;
         juce::ignoreUnused (maxBlockSize);
 
@@ -332,6 +400,7 @@ namespace dsp
         firstSlice = true;
         lfoBlend = 1.0f;
         lastLfoShape = -1;
+        lastLfoCycle = -1.0;
         tunedHpf = tunedDriveTone = -1.0f;
     }
 
@@ -495,8 +564,20 @@ namespace dsp
             prepareChunk (params, pos, length);
 
             for (auto& voice : voices)
-                if (voice.isActive())
-                    voice.render (osLeft + pos, osRight + pos, length, chunk);
+            {
+                if (! voice.isActive())
+                    continue;
+                int from = 0;
+                if (voice.isStealing() && voice.stealSamplesLeft() <= length)
+                {
+                    // The stolen note fades out, then the new one starts at that very sample
+                    from = voice.stealSamplesLeft();
+                    voice.render (osLeft + pos, osRight + pos, from, chunk);
+                    voice.startStolenNote();
+                }
+                if (from < length)
+                    voice.render (osLeft + pos, osRight + pos, length, chunk, from);
+            }
         }
     }
 
@@ -596,12 +677,15 @@ namespace dsp
         // The LFO, either free in Hz or locked to the song
         const auto& tempo = blockTempo;
         double step;
-        auto startBlend = [this] {
+        // A jump in the song glides over 8 ms (tight timing); a new shape over 30 ms; a new
+        // division over 80 ms (the LFO lands somewhere else in its cycle), so they never click
+        auto startBlend = [this] (float seconds) {
             lfoBlendFrom = lfoLast;
             lfoBlend = 0.0f;
+            lfoBlendStep = 1.0f / (seconds * osRate);
         };
         if (lastLfoShape >= 0 && p.lfoShape != lastLfoShape)
-            startBlend();
+            startBlend (0.03f);
         lastLfoShape = p.lfoShape;
         if (p.lfoSync)
         {
@@ -609,14 +693,17 @@ namespace dsp
             const auto bars = p.lfoDivision == 0 ? 4 : p.lfoDivision == 1 ? 2 : p.lfoDivision == 2 ? 1 : 0;
             const auto cycleBeats = bars > 0 ? bars * tempo.beatsPerBar : Params::lfoDivisionBeats (p.lfoDivision);
             step = tempo.bpm / 60.0 / cycleBeats / osRate;
-            if (tempo.isPlaying && ! p.lfoRetrig)
+            const auto divisionChanged = lastLfoCycle > 0.0 && std::abs (cycleBeats - lastLfoCycle) > 1.0e-9;
+            lastLfoCycle = cycleBeats;
+            if ((tempo.isPlaying || tempo.hasOwnClock) && ! p.lfoRetrig)
             {
                 const auto seconds = ((double) blockStartSample * osFactor + osPosition) / osRate;
-                const auto ppq = tempo.ppqAtBlockStart + seconds * tempo.bpm / 60.0;
+                const auto ppq = tempo.ppqAt (seconds * sampleRate, tempo.bpm / 60.0 / sampleRate);
                 // Bar cycles count from the bar number; note values from the song's start
-                const auto position = bars > 0 ? (double) (tempo.barCount % bars) * tempo.beatsPerBar + (ppq - tempo.barStartPpq) : ppq;
+                // (our own clock's bars simply start at beat 0)
+                const auto position = bars > 0 && tempo.isPlaying ? (double) (tempo.barCount % bars) * tempo.beatsPerBar + (ppq - tempo.barStartPpq) : ppq;
                 if (lfo.setPhase (std::fmod (position / cycleBeats, 1.0)))
-                    startBlend(); // the song looped, jumped or started: don't let the LFO jump
+                    startBlend (divisionChanged ? 0.08f : 0.008f); // the song looped, jumped or started, or a new division
             }
         }
         else
@@ -630,7 +717,7 @@ namespace dsp
         const auto bendStep = (bend.value - bendStart) / (float) length;
         const auto vibratoAmount = juce::jlimit (0.0f, 1.0f, p.lfoPitch + 0.12f * motion + 0.5f * modWheel * p.modWheelVib);
         const auto vibrato = Params::vibratoSemitones (vibratoAmount);
-        const auto blendStep = 1.0f / (0.008f * osRate);
+        const auto blendStep = lfoBlendStep;
 
         for (int i = 0; i < length; ++i)
         {
@@ -650,7 +737,10 @@ namespace dsp
 
     Ramp SynthEngine::smoothed (Smoother& smoother, float target, int length)
     {
-        // Exactly what a per-sample smoother would do over `length` samples, then a straight line
+        // Exactly what a per-sample smoother would do over `length` samples, then a straight line.
+        // (A bad number that got in once is dropped, so it can't stay for ever.)
+        if (! std::isfinite (smoother.value))
+            smoother.value = std::isfinite (target) ? target : 0.0f;
         const auto start = smoother.value;
         smoother.coef = length == chunkSize ? smoothChunk : std::pow (smoothPerSample, (float) length);
         smoother.process (target);
@@ -716,6 +806,7 @@ namespace dsp
             {
                 lfoBlendFrom = lfoLast; // crossfade, so notes still ringing don't click
                 lfoBlend = 0.0f;
+                lfoBlendStep = 1.0f / (0.008f * osRate);
                 lfo.restart();
             }
             lfo.triggerFade (p.lfoDelay, osRate);
@@ -749,7 +840,10 @@ namespace dsp
             }
 
             const auto glideFrom = glideOn && lastPitch >= 0.0f ? lastPitch : -1.0f;
-            voice->start (note, velocity, glideFrom, true, ! voice->isActive(), stack, true);
+            if (voice->isActive() && voice->note != note)
+                voice->steal (note, velocity, glideFrom, stack, stealFadeSamples); // all busy: fade, then start
+            else
+                voice->start (note, velocity, glideFrom, true, ! voice->isActive(), stack, true);
             voice->keyCount = holds;
             voice->startedAt = ++noteCounter;
         }

@@ -68,13 +68,21 @@ ceiling 0.966). The oversampler and limiter delays are reported to the host as l
 - `source/PresetManager.*`, `source/FactoryPresets.cpp`: factory sounds (only the values that
   differ from Init; the last number of each is its hidden level in dB, for loudness matching),
   user presets as XML in Documents\Dinyth\Presets (*.dinyth, version 2 stores `level`),
-  next/previous, Random (picks a kind of sound first). Presets never touch the Volume knob: it's
-  yours. The level is saved in projects as `presetLevel`. Loading is a seqlock
-  (`changeSequence`): the audio thread hears the old preset or the new one, never a mix.
-  Save asks before replacing a sound of the same name.
+  next/previous, Random (picks a kind of sound first, then measures it: `PluginProcessor::
+  measureLevel` plays `LevelMeter::phrase()` through a private copy at 32 kHz, about 0.3 s here,
+  and gives it a level like the factory sounds). Presets never touch the Volume knob: it's
+  yours. The level is saved in projects as `presetLevel`. Loading, and reopening a project, is
+  a seqlock (`changeSequence`): the audio thread hears the old sound or the new one, never a mix.
+  Presets are told apart by what they are (factory index or file), not by name: a sound of yours
+  can be called "Init" (`isCurrent`, `presetIsUser` in projects). Save asks before replacing.
 - `source/ui/`: Theme (colours), LookAndFeel, Controls (Knob, Segmented, Power, Choice,
   Panel, HelpHover), Views (Scope, EnvelopeView, LfoView, HelpBar), PresetBrowser, Pages.
-  `PluginEditor` draws everything at 1100x720 and scales it to the window.
+  `PluginEditor` draws everything at 1100x720 and scales it to the window. The on-screen
+  keyboard talks to the audio thread through lock-free queues (`KeyQueue`), both ways;
+  `MainView`'s 30 Hz timer calls `updateKeyboardDisplay`. Callbacks that can arrive after the
+  window has closed (the Save box) hold a `SafePointer`.
+- `source/LevelMeter.h`: the loudness target (-21.5 dB), the test phrase and the loudest-300 ms
+  measure, shared by the tests and Random.
 - Tests (`tests/`): sound tests render every factory preset and check finite / peak <= 1 /
   not silent / no DC; every parameter at min and max; random sounds; arp; voices; state
   save/reopen; user preset round trip; every page draws. `DINYTH_RENDER_DIR` writes WAVs,
@@ -83,8 +91,10 @@ ceiling 0.966). The oversampler and limiter delays are reported to the host as l
   malloc/realloc/calloc on Linux; must be 0; off in sanitizer builds), blocks bigger than
   prepared, mono, 0-sample blocks, MIDI past the block end, re-prepare mid-note, playing
   without ppq; arp switched on while holding, 100% gate ties, LFO delay with the arp; the same
-  key from two sources; a preset load interrupted half way; silent voices freed; idle CPU;
-  the delay switched back on; and a chaos run (random MIDI, knobs, presets and host moves).
+  key from two sources; a preset load and a project reopen interrupted half way; silent voices
+  freed; idle CPU; the delay switched back on; sleeping never changes the sound (null test, with
+  and without the sleep); bypass never leaves notes or echoes; NaN from the host, the effects or
+  a voice never sticks; the on-screen keyboard both ways; and a chaos run.
 - `LevelTests.cpp` ([levels]): every preset within 1 dB of the loudness target and never
   limited on the test phrase; an 8-note full-velocity chord limited by < 0.5 dB; Volume never
   moved by presets; reported latency = measured; tail length covers the ringing.
@@ -92,10 +102,16 @@ ceiling 0.966). The oversampler and limiter delays are reported to the host as l
   brightness, limiting); `DINYTH_UPDATE_REFERENCE=1` rewrites it, only in a commit that says
   REFERENCE CHANGE.
 - `TempoTests.cpp` ([tempo]): arp, synced LFO, delay and pump at 12 tempos, 4 sample rates and
-  8 buffer sizes, plus loops, jumps, tempo changes and stop/start. `QualityTests.cpp`
-  ([quality]): tuning, a click score for ~50 note events and knob/switch moves, stuck notes,
-  same sound at every sample rate and buffer size, aliasing at 44.1k, CPU and fading tails.
-  `DINYTH_VERBOSE=1` prints per-preset numbers. Keep every click score near 1.
+  8 buffer sizes, plus loops, jumps, tempo changes and stop/start, and the song stopped (pump,
+  LFO and arp follow your first key). `QualityTests.cpp` ([quality]): tuning, a click score for
+  ~50 note events and knob/switch moves, the fine click finder (`stepDb`: any step more than
+  60 dB under the sound fails; a test proves it catches a -50 dB step), voice steals, stuck
+  notes, same sound at every sample rate and buffer size, aliasing (< -50 dB), CPU (best of 3,
+  < 20% of a core here) and fading tails. `DINYTH_VERBOSE=1` prints per-preset numbers.
+- `ScreenshotTests.cpp` ([editor]): pages draw, two windows, closing the window with the Save
+  box open (needs a screen: CI's sanitizer job runs the tests under Xvfb; skipped without one).
+- CI: `build_and_test.yml` (Windows: build, tests, pluginval 10, installer) and
+  `sanitizers.yml` (Linux, ASan + UBSan, every test but CPU timing, under Xvfb).
 
 ## Rules that keep it clean (learned the hard way, Dec 2026)
 
@@ -108,6 +124,22 @@ ceiling 0.966). The oversampler and limiter delays are reported to the host as l
 - Poly notes start their oscillator at a random point (like a Juno's free-running DCOs), so a
   chord struck at once doesn't stack its waves into one spike. Mono starts at the same point
   every time (punchy). Tests that time onsets use a square wave, which doesn't care.
+- Stealing a voice (all 8 busy): the old note fades over 3 ms, then the new one starts from
+  silence with its own attack, at that exact sample (`Voice::steal`, `renderVoices` splits the
+  chunk). The same key again just restarts its own voice.
+- With the song stopped, Dinyth has its own clock (`TempoInfo::hasOwnClock`), shared by the
+  arp, pump and synced LFO. It carries on from where the song stopped, and restarts (beat 1) on
+  a key that starts the arp or the first key after silence, at that key's sample
+  (`restartSample`), so it doesn't depend on the buffer size. LFO glides: song jumps 8 ms, a
+  new shape 30 ms, a new division 80 ms.
+- Sleeping (nothing playing for 1 s) only once the delay and reverb are empty (fed silence for
+  their whole length); while asleep the effects' sweeps and the pump keep moving (`fx.skip`), so
+  waking sounds exactly the same (a test compares with and without sleep).
+- Bypass: silence; coming back, voices stop at once (the output was silent), the arp lets go and
+  the effects forget their tails.
+- Bad numbers: settings from the host are checked (NaN becomes the default), a voice that goes
+  bad stops and clears, the effects go silent and empty for a block if anything isn't finite,
+  and the engine's smoothers drop a bad value.
 - Timing tests measure from where the host hears it: after `getLatencySamples()`.
 - Nothing may depend on the host's buffer size: per-sample or seconds-based clocks only (the
   Vintage wander counts seconds, not chunks).
@@ -126,13 +158,16 @@ ceiling 0.966). The oversampler and limiter delays are reported to the host as l
   Bar-long LFO cycles follow the host's time signature and bar count.
 - Known gaps: the tape's wobble is a moving delay (0.25 ms plus about 1 ms at the default Wow,
   up to 5 ms at full Wow) that isn't reported as latency, by choice: reporting it would delay
-  everyone. The "fussy click finder" (third-difference score) still flags one-pole smoother
-  starts and some switches (LFO shape, Voice mode); it prints, it doesn't fail yet.
+  everyone. While asleep the engine's free LFO and the Vintage wander stand still (nothing is
+  playing, so you can't hear it; the sleep null test turns Vintage off for that reason). The
+  worst knob move in the fine click finder is the attack time cut short mid-attack (-61.6 dB,
+  limit -60): that one is how envelopes behave.
 
 ## Loudness
 
 Factory presets are matched to -21.5 dB (loudest 300 ms of the test phrase, within 1 dB) by
-their hidden level, leaving room for 8-note full-velocity chords without the limiter. After
+their hidden level, leaving room for 8-note full-velocity chords without the limiter. Random
+sounds are measured when made (within 1.5 dB). After
 changing a preset's sound, run `DINYTH_VERBOSE=1 Builds/Tests "Every preset sits at the same
 loudness,A full 8-note chord*"`, move its level by (target - measured), check the chord test,
 and regenerate the reference CSV (REFERENCE CHANGE).

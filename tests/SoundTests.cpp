@@ -174,7 +174,7 @@ TEST_CASE ("Random sounds are always safe", "[sound][presets]")
         CHECK (result.finite);
         CHECK (result.rms > 0.002f);
         const auto squash = plugin.takeLimiterReductionDb();
-        CHECK (squash < 3.0f); // not so loud that the limiter has to clamp it hard
+        CHECK (squash < 0.1f); // measured and levelled like the factory sounds: the limiter has nothing to do
         worstRandom = std::max (worstRandom, squash);
     }
     std::printf ("[sound] random sounds: the limiter turned things down by at most %.2f dB\n", worstRandom);

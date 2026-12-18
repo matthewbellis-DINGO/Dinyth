@@ -80,4 +80,21 @@ struct TempoInfo
     double beatsPerBar = 4.0;     // from the time signature (3/4 = 3, 6/8 = 3)
     double barStartPpq = 0.0;     // where the current bar began
     long long barCount = 0;       // which bar that is (for LFO cycles several bars long)
+    // Set by the plugin: when the song isn't playing, ppqAtBlockStart is Dinyth's own clock,
+    // shared by the arp, pump and synced LFO so they stay in time with each other. (Tests that
+    // drive one part on its own leave it off, and that part keeps a clock of its own.)
+    bool hasOwnClock = false;
+    // The own clock restarts during this block, at this sample (a key started a new phrase):
+    // before it, the clock ran on from ppqBeforeRestart; from it, ppqAtBlockStart applies
+    // (so that sample is beat 0). -1 = no restart. Splitting at the sample keeps the sound the
+    // same whatever the host's buffer size.
+    int restartSample = -1;
+    double ppqBeforeRestart = 0.0;
+
+    // Where the clock is at a sample of this block
+    double ppqAt (double sample, double beatsPerSample) const
+    {
+        const auto start = restartSample >= 0 && sample < restartSample ? ppqBeforeRestart : ppqAtBlockStart;
+        return start + sample * beatsPerSample;
+    }
 };

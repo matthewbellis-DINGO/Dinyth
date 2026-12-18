@@ -13,6 +13,15 @@ namespace dsp
             if (phase >= 1.0f)
                 phase -= 1.0f;
         }
+
+        // Many samples at once, one by one, so it lands exactly where running would have
+        void advanceBy (float& phase, float step, int samples)
+        {
+            if (step <= 0.0f)
+                return;
+            for (int i = 0; i < samples; ++i)
+                advance (phase, step);
+        }
     }
 
     //==============================================================================
@@ -39,6 +48,12 @@ namespace dsp
         wet.reset (0.0f);
         depthSamples.reset (0.0005f * sampleRate);
         started = false;
+        lastStep = 0.0f;
+    }
+
+    void JunoChorus::skip (int numSamples)
+    {
+        advanceBy (phase1, lastStep, numSamples);
     }
 
     void JunoChorus::process (float* left, float* right, int numSamples, int mode)
@@ -59,6 +74,7 @@ namespace dsp
                 line[0].push (left[i]);
                 line[1].push (right[i]);
             }
+            lastStep = 0.0f;
             return;
         }
 
@@ -78,6 +94,7 @@ namespace dsp
         const auto centre = 0.0035f * sampleRate;
         const auto depth = depthMs * 0.001f * sampleRate;
         const auto step = rate / sampleRate;
+        lastStep = step;
 
         for (int i = 0; i < numSamples; ++i)
         {
@@ -115,6 +132,22 @@ namespace dsp
         wet.reset (0.0f);
         firstBlock = true;
         fresh = true;
+        coefFresh = true;
+        coefClock = 0;
+        coefStep[0] = coefStep[1] = 0.0f;
+        lastStep = 0.0f;
+    }
+
+    void Phaser::skip (int numSamples)
+    {
+        if (lastStep <= 0.0f)
+            return;
+        // As if it had run: the phase and the coefficient clock move on; the coefficient is
+        // worked out afresh on waking
+        advanceBy (phase, lastStep, numSamples);
+        coefClock += (unsigned) numSamples;
+        coefFresh = true;
+        coefStep[0] = coefStep[1] = 0.0f;
     }
 
     void Phaser::process (float* left, float* right, int numSamples, float rate, float depth, float feedback, float mix, bool on)
@@ -125,9 +158,14 @@ namespace dsp
             fresh = false;
         }
         if (! on && wet.value < 0.0001f)
+        {
+            lastStep = 0.0f;
+            coefFresh = true; // switched back on, the sweep starts exactly where it is
             return;
+        }
 
         const auto step = rate / sampleRate;
+        lastStep = step;
         const auto octavesTarget = 0.5f + depth * 5.0f;
         const auto minHz = 160.0f;
         const auto maxHz = 0.45f * sampleRate;
@@ -138,19 +176,38 @@ namespace dsp
             firstBlock = false;
         }
 
+        // The all-pass coefficient for a point in the sweep. The right side sweeps a quarter-turn
+        // behind the left, for width.
+        auto coefAt = [&] (float atPhase, float sweep, int ch) {
+            auto p = atPhase + (float) ch * 0.25f;
+            p -= std::floor (p);
+            const auto lfo = std::sin (twoPi * p);
+            const auto hz = std::min (maxHz, minHz * std::exp2 (sweep * (0.5f + 0.5f * lfo)));
+            const auto t = std::tan (pi * hz / sampleRate);
+            return (t - 1.0f) / (t + 1.0f);
+        };
+        if (coefFresh)
+        {
+            for (int ch = 0; ch < 2; ++ch)
+                coefNow[ch] = coefAt (phase, octaves.value, ch);
+            coefFresh = false;
+        }
+
         for (int i = 0; i < numSamples; ++i)
         {
             const auto w = wet.process (on ? mix : 0.0f);
             const auto sweep = octaves.process (octavesTarget);
             const auto fb = feedbackAmount.process (feedback);
+            // The sweep is slow: work the coefficient out every 8 samples (on a clock that
+            // doesn't care about the host's buffer size) and glide in a straight line between
+            if ((coefClock++ & 7) == 0)
+                for (int ch = 0; ch < 2; ++ch)
+                    coefStep[ch] = (coefAt (phase + 8.0f * step, sweep, ch) - coefNow[ch]) * 0.125f;
             for (int ch = 0; ch < 2; ++ch)
             {
                 auto* data = ch == 0 ? left : right;
-                // The right side sweeps a quarter-turn behind the left, for width
-                const auto lfo = std::sin (twoPi * (phase + (float) ch * 0.25f));
-                const auto hz = std::min (maxHz, minHz * std::exp2 (sweep * (0.5f + 0.5f * lfo)));
-                const auto t = std::tan (pi * hz / sampleRate);
-                const auto a = (t - 1.0f) / (t + 1.0f);
+                coefNow[ch] += coefStep[ch];
+                const auto a = coefNow[ch];
 
                 const auto x = data[i];
                 auto y = x + softClip (fb * lastOut[ch]);
@@ -188,8 +245,30 @@ namespace dsp
         for (auto& t : tone)
             t.reset();
         wowNoise.reset();
+        drift = 0.0f;
         wet.reset (0.0f);
         started = false;
+        running = false;
+    }
+
+    void TapeWobble::advanceWobble()
+    {
+        if (--randomCountdown <= 0)
+        {
+            randomTarget = random.bipolar();
+            randomCountdown = (int) (sampleRate * (0.4f + 0.6f * random.unipolar()));
+        }
+        drift = wowNoise.process (randomTarget);
+        advance (wowPhase, 0.5f / sampleRate);
+        advance (flutterPhase, 6.3f / sampleRate);
+        advance (flutterPhase2, 9.7f / sampleRate);
+    }
+
+    void TapeWobble::skip (int numSamples)
+    {
+        if (running)
+            for (int i = 0; i < numSamples; ++i)
+                advanceWobble();
     }
 
     void TapeWobble::process (float* left, float* right, int numSamples, float wow, float flutter, float age, bool on)
@@ -209,8 +288,10 @@ namespace dsp
                 line[0].push (left[i]);
                 line[1].push (right[i]);
             }
+            running = false;
             return;
         }
+        running = true;
 
         const auto msToSamples = 0.001f * sampleRate;
         const auto minimumDelay = std::max (3.0f, 0.25f * msToSamples);
@@ -221,15 +302,7 @@ namespace dsp
         {
             const auto w = wet.process (on ? 1.0f : 0.0f);
 
-            if (--randomCountdown <= 0)
-            {
-                randomTarget = random.bipolar();
-                randomCountdown = (int) (sampleRate * (0.4f + 0.6f * random.unipolar()));
-            }
-            const auto drift = wowNoise.process (randomTarget);
-            advance (wowPhase, 0.5f / sampleRate);
-            advance (flutterPhase, 6.3f / sampleRate);
-            advance (flutterPhase2, 9.7f / sampleRate);
+            advanceWobble();
 
             const auto wowSignal = 0.6f * std::sin (twoPi * wowPhase) + 0.8f * drift;
             const auto flutterSignal = 0.7f * std::sin (twoPi * flutterPhase) + 0.3f * std::sin (twoPi * flutterPhase2);
@@ -291,6 +364,7 @@ namespace dsp
         tunedTone = -1.0f;
         staleAge = -1;
         samplesSinceOff = 1 << 30;
+        quietWrites = 1 << 30;
     }
 
     void StereoDelay::process (float* left, float* right, int numSamples, float delaySeconds, float feedback,
@@ -393,8 +467,11 @@ namespace dsp
             const auto straightRight = inRight + softClip (fb * echoRight);
             const auto bounceLeft = 0.5f * (inLeft + inRight) + softClip (fb * echoRight);
             const auto bounceRight = softClip (fb * echoLeft);
-            line[0].push (straightLeft + (bounceLeft - straightLeft) * pp);
-            line[1].push (straightRight + (bounceRight - straightRight) * pp);
+            const auto writeLeft = straightLeft + (bounceLeft - straightLeft) * pp;
+            const auto writeRight = straightRight + (bounceRight - straightRight) * pp;
+            line[0].push (writeLeft);
+            line[1].push (writeRight);
+            quietWrites = std::abs (writeLeft) + std::abs (writeRight) < 1.0e-6f ? std::min (quietWrites + 1, 1 << 30) : 0;
 
             left[i] += echoLeft * w;
             right[i] += echoRight * w;
@@ -427,6 +504,8 @@ namespace dsp
         const int tapTable[14] = { 266, 2974, 1913, 1996, 1990, 187, 1066, 353, 3627, 1228, 2673, 2111, 335, 121 };
         for (int i = 0; i < 14; ++i)
             taps[i] = scaled (tapTable[i]);
+        // Pre-delay + the input diffusers + both halves of the tank, with room to spare
+        emptyAfter = (int) (0.25f * sampleRate) + scaled (142 + 107 + 379 + 277 + 672 + 4453 + 1800 + 3720 + 908 + 4217 + 2656 + 3163) * 2;
 
         wet.setTime (0.03f, sampleRate);
         sizeAmount.setTime (0.05f, sampleRate);
@@ -451,8 +530,44 @@ namespace dsp
         inputGain.reset (0.0f);
         firstBlock = true;
         everRun = false;
+        hasTail = false;
+        quietRun = 0;
+        modClock = 0;
+        modFresh = true;
+        modLeftStep = modRightStep = 0.0f;
         clearing = -1;
         tunedTone = -1.0f;
+    }
+
+    void PlateReverb::forget()
+    {
+        for (int i = 0; i < lineCount; ++i)
+            clearOneLine (i);
+        clearing = -1;
+        dampLeft = dampRight = feedLeft = feedRight = 0.0f;
+        bandwidth.reset();
+        hasTail = false;
+    }
+
+    void PlateReverb::skip (int numSamples)
+    {
+        if (! hasTail)
+            return;
+        // As if it had run: the wobble's phase, its clock and its straight-line glide move on
+        for (int i = 0; i < numSamples; ++i)
+        {
+            if ((modClock++ & 15) == 0)
+            {
+                const auto excursion = 16.0f * sampleRate / 29761.0f;
+                auto ahead = lfoPhase + 16.0f * 0.9f / sampleRate;
+                ahead -= std::floor (ahead);
+                modLeftStep = (excursion * (0.5f + 0.5f * std::sin (twoPi * ahead)) - modLeftNow) * (1.0f / 16.0f);
+                modRightStep = (excursion * (0.5f + 0.5f * std::cos (twoPi * ahead)) - modRightNow) * (1.0f / 16.0f);
+            }
+            advance (lfoPhase, 0.9f / sampleRate);
+            modLeftNow += modLeftStep;
+            modRightNow += modRightStep;
+        }
     }
 
     void PlateReverb::clearOneLine (int index)
@@ -538,9 +653,28 @@ namespace dsp
             d = input[2].process (d, 0.625f);
             d = input[3].process (d, 0.625f);
 
+            // The tank's slow wobble (0.9 Hz): its sine and cosine every 16 samples, on a clock
+            // that doesn't care about the host's buffer size, in straight lines between
+            if ((modClock++ & 15) == 0)
+            {
+                auto ahead = lfoPhase + 16.0f * lfoStep;
+                ahead -= std::floor (ahead);
+                const auto targetLeft = excursion * (0.5f + 0.5f * std::sin (twoPi * ahead));
+                const auto targetRight = excursion * (0.5f + 0.5f * std::cos (twoPi * ahead));
+                if (modFresh)
+                {
+                    modLeftNow = excursion * (0.5f + 0.5f * std::sin (twoPi * lfoPhase));
+                    modRightNow = excursion * (0.5f + 0.5f * std::cos (twoPi * lfoPhase));
+                    modFresh = false;
+                }
+                modLeftStep = (targetLeft - modLeftNow) * (1.0f / 16.0f);
+                modRightStep = (targetRight - modRightNow) * (1.0f / 16.0f);
+            }
             advance (lfoPhase, lfoStep);
-            const auto offsetLeft = excursion * (0.5f + 0.5f * std::sin (twoPi * lfoPhase));
-            const auto offsetRight = excursion * (0.5f + 0.5f * std::cos (twoPi * lfoPhase));
+            modLeftNow += modLeftStep;
+            modRightNow += modRightStep;
+            const auto offsetLeft = modLeftNow;
+            const auto offsetRight = modRightNow;
 
             // The left half of the tank
             const auto mLeft = modLeft.processModulated (d + decay * feedRight, -0.7f, offsetLeft);
@@ -562,6 +696,10 @@ namespace dsp
 
             feedLeft = newFeedLeft;
             feedRight = newFeedRight;
+            // Everything going into the tank's lines: when it has all been silent for longer than
+            // the longest path through them, the tank is empty
+            const auto energy = std::abs (x) + std::abs (d) + std::abs (mLeft) + std::abs (mRight) + std::abs (aLeft) + std::abs (aRight);
+            quietRun = energy < 1.0e-6f ? std::min (quietRun + 1, 1 << 30) : 0;
 
             // Dattorro's output taps: each side mostly hears the other half of the tank
             const auto yLeft = 0.6f * (delayRight1.line.readInt (taps[0]) + delayRight1.line.readInt (taps[1])
@@ -576,6 +714,15 @@ namespace dsp
             left[i] = left[i] * (1.0f - 0.3f * w) + yLeft * w;
             right[i] = right[i] * (1.0f - 0.3f * w) + yRight * w;
         }
+    }
+
+    void FxChain::skip (float* silentLeft, float* silentRight, int numSamples, const EngineParams& p, const TempoInfo& tempo)
+    {
+        chorus.skip (numSamples);
+        phaser.skip (numSamples);
+        tape.skip (numSamples);
+        reverb.skip (numSamples);
+        pump.process (silentLeft, silentRight, numSamples, p.pumpAmount, Params::pumpRateBeats (p.pumpRate), tempo, p.pumpOn);
     }
 
     //==============================================================================
@@ -603,10 +750,14 @@ namespace dsp
         const auto bpm = tempo.bpm > 1.0 ? tempo.bpm : 120.0;
         const auto beatsPerSample = bpm / 60.0 / sampleRate;
 
-        // Follow the song while it plays; when it stops, carry on from where it was
+        // Follow the song while it plays. When it stops: Dinyth's own clock (shared with the arp
+        // and LFO), or if there's none, carry on from where the song was
         if (wasPlaying && ! tempo.isPlaying)
             internalBeat = clockEnd;
-        const auto startBeat = tempo.isPlaying ? tempo.ppqAtBlockStart : internalBeat;
+        const auto followClock = tempo.isPlaying || tempo.hasOwnClock;
+        // (a restart part-way through the block happens at its sample, below)
+        const auto restartAt = followClock && ! tempo.isPlaying ? tempo.restartSample : -1;
+        const auto startBeat = followClock ? (restartAt >= 0 ? tempo.ppqBeforeRestart : tempo.ppqAtBlockStart) : internalBeat;
         const auto jumped = std::abs (startBeat - clockEnd) > 0.01 || std::abs (cycleBeats - lastCycle) > 1.0e-9;
         if (jumped)
         {
@@ -615,7 +766,8 @@ namespace dsp
         }
         wasPlaying = tempo.isPlaying;
         lastCycle = cycleBeats;
-        clockEnd = startBeat + numSamples * beatsPerSample;
+        const auto endStart = restartAt >= 0 ? tempo.ppqAtBlockStart : startBeat;
+        clockEnd = endStart + numSamples * beatsPerSample;
         internalBeat = tempo.isPlaying ? clockEnd : internalBeat + numSamples * beatsPerSample;
 
         if (! started)
@@ -630,7 +782,13 @@ namespace dsp
         for (int i = 0; i < numSamples; ++i)
         {
             const auto d = depth.process (on ? amount : 0.0f);
-            const auto beat = startBeat + i * beatsPerSample;
+            if (i == restartAt) // the clock restarts here: glide to the new place in the cycle
+            {
+                duckFrom = lastDuck;
+                duckBlend = 0.0f;
+            }
+            const auto beat = restartAt >= 0 && i >= restartAt ? tempo.ppqAtBlockStart + i * beatsPerSample
+                                                                : startBeat + i * beatsPerSample;
             const auto cycles = beat / cycleBeats;
             const auto phase = (float) (cycles - std::floor (cycles)); // 0 to 1, also before bar 1
             // A quick dip at the start of each beat, then a smooth swell back up
@@ -775,11 +933,23 @@ namespace dsp
             volume.reset (target); // start at the right level, not glide to it from 0 dB
             firstBlock = false;
         }
+        float sum = 0.0f;
         for (int i = 0; i < numSamples; ++i)
         {
             const auto g = volume.process (target);
             left[i] = dcBlock[0].process (left[i]) * g;
             right[i] = dcBlock[1].process (right[i]) * g;
+            sum += left[i] + right[i];
+        }
+
+        // A NaN or infinity anywhere (it would ring round the delay and reverb for ever): this
+        // block goes silent and the effects start again empty
+        if (! std::isfinite (sum))
+        {
+            std::fill (left, left + numSamples, 0.0f);
+            std::fill (right, right + numSamples, 0.0f);
+            forgetTails();
+            volume.reset (target);
         }
 
         limiter.process (left, right, numSamples);

@@ -68,13 +68,19 @@ namespace dsp
             newPhase -= std::floor (newPhase);
             auto difference = newPhase - phase;
             difference -= std::round (difference);
+            const auto jump = std::abs (difference) > 0.01;
+            // A tiny correction back across the start of the cycle (we've just wrapped, the clock
+            // says not quite yet): leave it. Going back would wrap a second time and pick a second
+            // random step, so the random shape would depend on the host's buffer size.
+            if (! jump && newPhase > phase + 0.5)
+                return false;
             if (newPhase < phase - 0.5) // wrapped round
             {
                 lastRandom = nextRandom;
                 nextRandom = random.bipolar();
             }
             phase = newPhase;
-            return std::abs (difference) > 0.01;
+            return jump;
         }
 
         float valueAt (int shape) const

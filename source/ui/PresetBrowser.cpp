@@ -39,15 +39,14 @@ void PresetBrowser::refresh()
     categoryNames = presets.categories();
 
     // Open the category of whatever is loaded
-    auto current = presets.getCurrentName();
+    lastVersion = presets.getCurrentVersion();
     juce::String wanted = category;
     for (auto& e : all)
-        if (e.name == current)
+        if (presets.isCurrent (e))
             wanted = e.category;
     if (wanted.isEmpty() && ! categoryNames.isEmpty())
         wanted = categoryNames[0];
     showCategory (wanted);
-    lastName = current;
 }
 
 void PresetBrowser::showCategory (const juce::String& name)
@@ -67,8 +66,7 @@ void PresetBrowser::showCategory (const juce::String& name)
 void PresetBrowser::timerCallback()
 {
     // Pick up a preset loaded somewhere else (the arrows, a saved file) or a new user preset
-    const auto name = presets.getCurrentName();
-    if (name != lastName)
+    if (presets.getCurrentVersion() != lastVersion)
     {
         refresh();
         return;
@@ -113,7 +111,7 @@ void PresetBrowser::PresetModel::paintListBoxItem (int row, juce::Graphics& g, i
     if (row < 0 || row >= (int) owner.shown.size())
         return;
     const auto& entry = owner.shown[(size_t) row];
-    const auto isCurrent = entry.name == owner.presets.getCurrentName();
+    const auto isCurrent = owner.presets.isCurrent (entry);
     const auto area = juce::Rectangle<int> (0, 0, width, height).reduced (4, 2).toFloat();
 
     if (isCurrent)
@@ -133,6 +131,6 @@ void PresetBrowser::PresetModel::listBoxItemClicked (int row, const juce::MouseE
     if (row < 0 || row >= (int) owner.shown.size())
         return;
     owner.presets.loadEntry (owner.shown[(size_t) row]);
-    owner.lastName = owner.presets.getCurrentName();
+    owner.lastVersion = owner.presets.getCurrentVersion();
     owner.list.repaint();
 }

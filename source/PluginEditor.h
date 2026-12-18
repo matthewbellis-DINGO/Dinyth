@@ -15,6 +15,7 @@ public:
     void resized() override;
 
     void showPage (int index);
+    void openSaveBoxForTests() { savePreset(); }
 
 private:
     void timerCallback() override;
@@ -55,6 +56,7 @@ public:
 
     // Opens a page (0 Play, 1 Sound, 2 Move, 3 FX, 4 Arp)
     void showPage (int index) { view.showPage (index); }
+    void openSaveBoxForTests() { view.openSaveBoxForTests(); }
 
 private:
     PluginProcessor& processorRef;

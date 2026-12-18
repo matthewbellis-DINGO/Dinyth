@@ -89,3 +89,38 @@ TEST_CASE ("Bad saved data is ignored", "[state]")
     plugin.setStateInformation (junk, (int) sizeof (junk));
     CHECK (plugin.getEditorSize() == juce::Point<int> (1100, 720));
 }
+
+TEST_CASE ("Your own sound with a factory sound's name never gets mixed up with it", "[state][presets]")
+{
+    const auto folder = juce::File::getSpecialLocation (juce::File::tempDirectory).getChildFile ("DinythNameClash");
+    folder.deleteRecursively();
+    PresetManager::setUserFolderForTests (folder);
+
+    PluginProcessor plugin;
+    render::setParam (plugin, Params::ID::cutoff, 777.0f);
+    REQUIRE (plugin.presets.saveUser ("Init")); // a user sound called "Init"
+    const auto all = plugin.presets.allPresets();
+    int factoryInit = -1, userInit = -1;
+    for (int i = 0; i < (int) all.size(); ++i)
+        if (all[(size_t) i].name == "Init")
+            (all[(size_t) i].factoryIndex >= 0 ? factoryInit : userInit) = i;
+    REQUIRE ((factoryInit >= 0 && userInit >= 0));
+    CHECK (plugin.presets.isCurrent (all[(size_t) userInit]));
+    CHECK (! plugin.presets.isCurrent (all[(size_t) factoryInit]));
+
+    // Next goes on from your sound, not from the factory one
+    plugin.presets.next();
+    const auto expected = userInit + 1 < (int) all.size() ? all[(size_t) userInit + 1].name : all[0].name;
+    CHECK (plugin.presets.getCurrentName() == expected);
+
+    // Saved and reopened, it's still yours
+    plugin.presets.loadEntry (all[(size_t) userInit]);
+    juce::MemoryBlock saved;
+    plugin.getStateInformation (saved);
+    PluginProcessor reopened;
+    reopened.setStateInformation (saved.getData(), (int) saved.getSize());
+    CHECK (reopened.presets.isCurrent (reopened.presets.allPresets()[(size_t) userInit]));
+
+    PresetManager::setUserFolderForTests ({});
+    folder.deleteRecursively();
+}

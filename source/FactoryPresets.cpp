@@ -193,7 +193,7 @@ const std::vector<FactoryPreset>& factoryPresets()
         { "Rolling House", "Bass", { { oscOctave, 1.0f }, { subLevel, 0.7f }, { cutoff, 420.0f }, { resonance, 0.2f },
             { filterEnv, 0.45f }, { fDecay, 0.14f }, { fSustain, 0.0f },
             { aDecay, 0.3f }, { aSustain, 0.0f }, { aRelease, 0.1f }, { voiceMode, 1.0f },
-            { pumpOn, 1.0f }, { pumpAmount, 0.45f } }, 3.3f },
+            { pumpOn, 1.0f }, { pumpAmount, 0.45f } }, 4.3f },
 
         // Two detuned saws beating against each other: the drum & bass Reese
         { "Reese", "Bass", { { oscOctave, 1.0f }, { uniVoices, 1.0f }, { uniDetune, 0.4f }, { uniWidth, 0.3f },
@@ -229,7 +229,7 @@ const std::vector<FactoryPreset>& factoryPresets()
             { sawLevel, 0.0f }, { pulseLevel, 1.0f }, { subLevel, 0.4f }, { oscOctave, 1.0f },
             { cutoff, 600.0f }, { resonance, 0.3f }, { filterEnv, 0.45f }, { fDecay, 0.15f }, { fSustain, 0.0f },
             { aDecay, 0.25f }, { aSustain, 0.0f }, { aRelease, 0.1f },
-            { pumpOn, 1.0f }, { pumpAmount, 0.4f } }, 0.5f },
+            { pumpOn, 1.0f }, { pumpAmount, 0.4f } }, 0.1f },
 
         // A rave chord stab: three detuned saws, a short snap and a room
         { "Chord Stab", "Plucks & Arps", { { uniVoices, 2.0f }, { uniDetune, 0.3f }, { cutoff, 1800.0f }, { resonance, 0.2f },

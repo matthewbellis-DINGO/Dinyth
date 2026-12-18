@@ -43,11 +43,23 @@ public:
     void next();
     void previous();
 
-    // Makes a brand-new random sound that still makes musical sense
+    // Makes a brand-new random sound that still makes musical sense, at the same loudness as
+    // the factory sounds (measureLevel, set by the plugin, plays it quietly to find its level)
     void randomise();
+    using Values = std::vector<std::pair<juce::String, float>>;
+    std::function<float (const Values&)> measureLevel;
+    // For measuring: sets a whole sound at once, as a preset load does
+    void applyForMeasuring (const Values& values, float newLevelDb) { applyAll (values, newLevelDb); }
 
-    juce::String getCurrentName() const { return currentName; }
-    void setCurrentName (const juce::String& n) { currentName = n; }
+    // Which preset is loaded. A sound of yours can share a factory sound's name, so presets are
+    // told apart by what they are (a factory index or a file), not just by name. (Read from
+    // any thread: the host saves projects from wherever it likes.)
+    juce::String getCurrentName() const;
+    bool isCurrent (const Entry&) const;
+    bool currentIsUser() const;
+    int getCurrentVersion() const { return currentVersion.load(); } // goes up on every change
+    // A project being reopened says which preset it had
+    void setCurrentFromProject (const juce::String& name, bool isUser);
 
     static juce::File userFolder();
     static void setUserFolderForTests (const juce::File& folder); // empty = the real folder
@@ -71,10 +83,20 @@ private:
     void applyAll (const std::vector<std::pair<juce::String, float>>& values, float newLevelDb);
     void step (int direction);
 
+    void setCurrent (const juce::String& name, int factoryIndex, const juce::File& file);
+
     juce::AudioProcessorValueTreeState& apvts;
+    static constexpr int notInList = -2; // a Random sound
+    mutable juce::SpinLock currentLock;
     juce::String currentName { "Init" };
+    int currentFactory = 0;
+    juce::File currentFile;
+    std::atomic<int> currentVersion { 0 };
     std::atomic<float> levelDb { initLevelDb() };
     static float initLevelDb();
+public:
+    static float defaultLevelDb() { return initLevelDb(); }
+private:
     std::vector<std::pair<juce::String, float>>* batch = nullptr;
     juce::Random random;
 };

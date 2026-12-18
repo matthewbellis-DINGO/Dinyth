@@ -738,3 +738,114 @@ TEST_CASE ("The pump stays sane before bar 1 (a count-in)", "[tempo]")
     CHECK (plugin.takeLimiterReductionDb() < 0.1f);
     CHECK (most < 0.5f);
 }
+
+TEST_CASE ("With the song stopped, the pump, synced LFO and arp follow your first key", "[tempo]")
+{
+    // Jamming with Waveform stopped there's no song to follow, so Dinyth's own clock starts on
+    // the key you press: the pump ducks and a synced LFO cycles in time with that key (and with
+    // the arp, which starts on it). The key comes at an odd time, well away from any old grid.
+    const double rate = 48000.0, bpm = 120.0, beat = 60.0 / bpm;
+    const double keyAt = 1.2345;
+
+    // Renders a high square note (its loudness doesn't depend on where its wave is), and
+    // returns its loudness curve: peak over one cycle of the note
+    auto render = [&] (const std::vector<std::pair<const char*, float>>& settings, const std::vector<render::Note>& notes,
+                       double seconds) {
+        PluginProcessor plugin;
+        for (auto [id, v] : std::vector<std::pair<const char*, float>> {
+                 { Params::ID::sawLevel, 0.0f }, { Params::ID::pulseLevel, 1.0f }, { Params::ID::pulseWidth, 0.0f },
+                 { Params::ID::cutoff, 18000.0f }, { Params::ID::filterEnv, 0.0f }, { Params::ID::vintage, 0.0f },
+                 { Params::ID::aAttack, 0.001f }, { Params::ID::aSustain, 1.0f } })
+            render::setParam (plugin, id, v);
+        for (auto [id, v] : settings)
+            render::setParam (plugin, id, v);
+        render::SongPlayHead song;
+        song.bpm = bpm;
+        song.playing = false;
+        auto r = render::play (plugin, notes, seconds, {}, &song);
+        const auto latency = plugin.getLatencySamples();
+        const auto window = (int) std::ceil (rate / 1046.5) + 1; // one cycle of C6
+        std::vector<float> env ((size_t) r.audio.getNumSamples(), 0.0f);
+        for (int i = window; i < r.audio.getNumSamples(); ++i)
+        {
+            float m = 0.0f;
+            for (int k = 0; k < window; ++k)
+                m = std::max (m, std::abs (r.audio.getSample (0, i - k)));
+            env[(size_t) i] = m;
+        }
+        return std::make_pair (env, (double) latency + window * 0.5);
+    };
+
+    // Where the loudness first falls through half way after each beat (from the key)
+    auto fallsAfterKey = [&] (const std::vector<float>& env, double lateness, int beats) {
+        const auto top = *std::max_element (env.begin(), env.end());
+        std::vector<double> offsets;
+        for (int b = 1; b <= beats; ++b)
+        {
+            const auto expected = keyAt + b * beat;
+            for (auto i = (int) ((expected - 0.3 * beat) * rate); i < (int) ((expected + 0.3 * beat) * rate); ++i)
+                if (env[(size_t) i - 1] >= 0.5f * top && env[(size_t) i] < 0.5f * top)
+                {
+                    offsets.push_back ((i - lateness) / rate - expected);
+                    break;
+                }
+        }
+        return offsets;
+    };
+
+    SECTION ("The pump, from silence")
+    {
+        auto [env, lateness] = render ({ { Params::ID::pumpOn, 1.0f }, { Params::ID::pumpAmount, 1.0f }, { Params::ID::pumpRate, 1.0f } },
+                                       { { keyAt, 3.0, 84 } }, 4.5);
+        const auto offsets = fallsAfterKey (env, lateness, 4);
+        REQUIRE (offsets.size() == 4);
+        // The duck's dip takes 1.5% of a beat to reach the bottom: half way is at about 0.75%
+        for (auto o : offsets)
+        {
+            INFO ("duck falls " << o * 1000.0 << " ms after the beat");
+            CHECK (o > -0.001);
+            CHECK (o < 0.015 * beat + 0.001);
+        }
+    }
+
+    SECTION ("The pump, when the arp starts while an old note still rings")
+    {
+        auto [env, lateness] = render ({ { Params::ID::pumpOn, 1.0f }, { Params::ID::pumpAmount, 1.0f }, { Params::ID::pumpRate, 1.0f },
+                                         { Params::ID::arpOn, 1.0f }, { Params::ID::arpRate, 3.0f }, { Params::ID::arpGate, 1.0f },
+                                         { Params::ID::aRelease, 3.0f } },
+                                       { { 0.3, 0.2, 72 }, { keyAt, 3.0, 84 } }, 4.5);
+        const auto offsets = fallsAfterKey (env, lateness, 4);
+        REQUIRE (offsets.size() == 4);
+        for (auto o : offsets)
+        {
+            INFO ("duck falls " << o * 1000.0 << " ms after the beat");
+            CHECK (o > -0.001);
+            CHECK (o < 0.015 * beat + 0.001);
+        }
+    }
+
+    SECTION ("A synced LFO")
+    {
+        // Square LFO on the volume, 1/4: it switches the sound off half way through each beat
+        // and back on at the start of the next one
+        auto [env, lateness] = render ({ { Params::ID::lfoSync, 1.0f }, { Params::ID::lfoShape, 4.0f }, { Params::ID::lfoDivision, 5.0f },
+                                         { Params::ID::lfoAmp, 1.0f } },
+                                       { { keyAt, 3.0, 84 } }, 4.5);
+        const auto top = *std::max_element (env.begin(), env.end());
+        int found = 0;
+        for (int b = 1; b <= 4; ++b)
+        {
+            const auto expected = keyAt + b * beat;
+            for (auto i = (int) ((expected - 0.25 * beat) * rate); i < (int) ((expected + 0.25 * beat) * rate); ++i)
+                if (env[(size_t) i - 1] < 0.5f * top && env[(size_t) i] >= 0.5f * top)
+                {
+                    const auto o = (i - lateness) / rate - expected;
+                    INFO ("LFO switches on " << o * 1000.0 << " ms after the beat");
+                    CHECK (std::abs (o) < 0.001);
+                    ++found;
+                    break;
+                }
+        }
+        CHECK (found == 4);
+    }
+}

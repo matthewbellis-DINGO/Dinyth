@@ -24,6 +24,7 @@ namespace dsp
 
         // Playing a pattern right now (audio thread only)
         bool isRunning() const { return running; }
+        bool anyKeyDown() const { return ! physical.empty(); }
 
     private:
         struct Held

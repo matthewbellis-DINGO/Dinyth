@@ -78,6 +78,17 @@ namespace dsp
         const auto bpm = tempo.bpm > 1.0 ? tempo.bpm : 120.0;
         const auto beatsPerSample = bpm / 60.0 / sampleRate;
         const auto hostPlaying = tempo.isPlaying;
+        if (tempo.hasOwnClock && ! hostPlaying)
+        {
+            // Use the plugin's shared clock. If it moved (it restarts on your first key), keep
+            // "how long since the last step" the same on the new clock
+            const auto shift = tempo.ppqAtBlockStart - internalBeat;
+            if (std::abs (shift) > 1.0e-9)
+            {
+                lastStepClock += shift;
+                internalBeat = tempo.ppqAtBlockStart;
+            }
+        }
         const auto startBeat = hostPlaying ? tempo.ppqAtBlockStart : internalBeat;
         const auto stepBeats = Params::arpRateBeats (p.arpRate);
         blockInternalBeat = internalBeat;

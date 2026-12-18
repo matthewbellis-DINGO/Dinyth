@@ -5,7 +5,7 @@
 
 // The effects rack, in the order the sound goes through it:
 // Phaser -> Chorus -> Tape -> Delay -> Reverb -> Pump -> Volume -> Limiter
-// (Drive runs inside the synth engine, at the doubled sample rate.)
+// (Drive runs inside the synth engine, at the voices' oversampled rate: 4x at 44.1/48 kHz.)
 namespace dsp
 {
     // Juno-style chorus: two short delays swept by a slow triangle, in opposite directions
@@ -16,12 +16,15 @@ namespace dsp
         void prepare (float sampleRate);
         void reset();
         void process (float* left, float* right, int numSamples, int mode);
+        // While Dinyth sleeps: move the sweep on as if it had been running (it never sounds different)
+        void skip (int numSamples);
 
     private:
         float sampleRate = 48000.0f;
         DelayLine line[2];
         OnePoleLowpass tone[2][2];
         float phase1 = 0.0f, phase2 = 0.25f;
+        float lastStep = 0.0f; // the sweep's step in the last block that ran (0 = it wasn't running)
         Smoother wet, depthSamples; // the depth glides when the mode changes, so it never clicks
         int lastMode = 0;
         bool started = false;
@@ -34,9 +37,14 @@ namespace dsp
         void prepare (float sampleRate);
         void reset();
         void process (float* left, float* right, int numSamples, float rate, float depth, float feedback, float mix, bool on);
+        void skip (int numSamples);
 
     private:
         static constexpr int stages = 6;
+        float lastStep = 0.0f;
+        float coefNow[2] {}, coefStep[2] {};
+        unsigned coefClock = 0;
+        bool coefFresh = true;
         float sampleRate = 48000.0f;
         float state[2][stages] {};
         float lastOut[2] {};
@@ -53,15 +61,18 @@ namespace dsp
         void prepare (float sampleRate);
         void reset();
         void process (float* left, float* right, int numSamples, float wow, float flutter, float age, bool on);
+        void skip (int numSamples);
 
     private:
+        void advanceWobble(); // one sample of the wow and flutter clocks
         float sampleRate = 48000.0f;
+        bool running = false;
         DelayLine line[2];
         OnePoleLowpass tone[2];
         OnePoleLowpass wowNoise;
         Random random { 0x7a9e0001u };
         float wowPhase = 0.0f, flutterPhase = 0.0f, flutterPhase2 = 0.0f;
-        float randomTarget = 0.0f;
+        float randomTarget = 0.0f, drift = 0.0f;
         int randomCountdown = 0;
         int toneClock = 0;
         bool started = false;
@@ -76,6 +87,10 @@ namespace dsp
         void reset();
         void process (float* left, float* right, int numSamples, float delaySeconds, float feedback, float tone,
                       float mix, bool pingPong, bool on);
+        // Everything in the lines becomes silence (without clearing them all at once)
+        void forget() { staleAge = 0; }
+        // True once the lines hold nothing you could hear: fed silence for their whole length
+        bool isEmpty() const { return std::max (quietWrites, samplesSinceOff) >= line[0].size(); }
 
     private:
         float sampleRate = 48000.0f;
@@ -85,6 +100,7 @@ namespace dsp
         Smoother time, wet, inputGain, feedbackAmount, toneKnob, pingPongAmount;
         bool firstBlock = true;
         int samplesSinceOff = 0;  // once the lines have been fed silence for their whole length, they're empty
+        int quietWrites = 0;      // how long only silence has gone into the lines (while on)
         int staleAge = -1;        // switched back on early: sound this old (or older) is from before
         int toneClock = 0;
         float tunedTone = -1.0f;
@@ -100,6 +116,10 @@ namespace dsp
         void prepare (float sampleRate);
         void reset();
         void process (float* left, float* right, int numSamples, float size, float tone, float preDelayMs, float mix, bool on);
+        void skip (int numSamples);
+        void forget(); // empties the tank now (it's small)
+        // True once nothing you could hear is left anywhere in the tank
+        bool isEmpty() const { return ! hasTail || quietRun >= emptyAfter; }
 
     private:
         struct Allpass
@@ -143,10 +163,14 @@ namespace dsp
         float dampLeft = 0.0f, dampRight = 0.0f;
         float feedLeft = 0.0f, feedRight = 0.0f;
         float lfoPhase = 0.0f;
+        float modLeftNow = 0.0f, modRightNow = 0.0f, modLeftStep = 0.0f, modRightStep = 0.0f;
+        unsigned modClock = 0;
+        bool modFresh = true;
         int taps[14] {};
         Smoother wet, sizeAmount, preDelaySamples, inputGain, toneKnob;
         bool firstBlock = true, everRun = false;
         bool hasTail = false;
+        int quietRun = 0, emptyAfter = 1; // samples of silence everywhere in the tank, and how many make it empty
         int clearing = -1;   // switched off: emptying the lines one per block (-1 = all empty)
         int toneClock = 0;
         float tunedTone = -1.0f, damping = 0.5f;
@@ -207,6 +231,26 @@ namespace dsp
         void process (float* left, float* right, int numSamples, const EngineParams& params, const TempoInfo& tempo);
 
         int latencySamples() const { return limiter.latencySamples(); }
+        // Nothing left ringing in the effects with memory (delay and reverb): safe to stop
+        // processing until the next note. The others remember under 50 ms.
+        bool isEmpty() const { return delay.isEmpty() && reverb.isEmpty(); }
+        // Drops everything still in the effects (after a bypass, it's all from before). The
+        // output was silent, so starting again from silence can't click.
+        void forgetTails()
+        {
+            delay.forget();
+            reverb.forget();
+            chorus.reset(); // these are small (a few ms of sound)
+            phaser.reset();
+            tape.reset();
+            limiter.reset();
+            dcBlock[0].reset();
+            dcBlock[1].reset();
+        }
+        // While Dinyth sleeps (only when isEmpty): the effects' slow sweeps keep moving, and the
+        // pump keeps time (it runs on the silent block, which is cheap), so waking up sounds
+        // exactly as if it had never slept
+        void skip (float* silentLeft, float* silentRight, int numSamples, const EngineParams& params, const TempoInfo& tempo);
 
         // The most the limiter turned the sound down since the last call, in dB (0 = never)
         float takeLimiterReductionDb()

@@ -8,30 +8,9 @@
 
 namespace
 {
-    constexpr double targetLoudness = -21.5; // dB, the loudest 300 ms of the test phrase
+    constexpr double targetLoudness = LevelMeter::targetDb; // dB, the loudest 300 ms of the test phrase
 
-    // The loudest 300 ms (mean square over both channels), in dB
-    double loudest300ms (const juce::AudioBuffer<float>& audio, double rate)
-    {
-        const auto window = (int) (0.3 * rate);
-        const auto n = audio.getNumSamples();
-        std::vector<double> power ((size_t) n);
-        for (int i = 0; i < n; ++i)
-        {
-            const double l = audio.getSample (0, i), r = audio.getSample (1, i);
-            power[(size_t) i] = 0.5 * (l * l + r * r);
-        }
-        double sum = 0.0, best = 0.0;
-        for (int i = 0; i < n; ++i)
-        {
-            sum += power[(size_t) i];
-            if (i >= window)
-                sum -= power[(size_t) (i - window)];
-            if (i >= window - 1)
-                best = std::max (best, sum / window);
-        }
-        return 10.0 * std::log10 (best + 1.0e-30);
-    }
+    double loudest300ms (const juce::AudioBuffer<float>& audio, double rate) { return LevelMeter::loudestDb (audio, rate); }
 
     double peakDb (const juce::AudioBuffer<float>& audio)
     {
@@ -251,4 +230,28 @@ TEST_CASE ("Every preset still sounds like its reference", "[levels][presets][re
         REQUIRE (file.replaceWithText (written));
         std::printf ("[levels] reference numbers written to %s\n", file.getFullPathName().toRawUTF8());
     }
+}
+
+TEST_CASE ("Random sounds come out about as loud as the factory sounds", "[levels][presets]")
+{
+    // Random measures each new sound and gives it a level, like the factory sounds have, so
+    // pressing it never lands on something far too quiet or too loud
+    double lowest = 200.0, highest = -200.0, slowest = 0.0;
+    for (int i = 0; i < 24; ++i)
+    {
+        PluginProcessor plugin;
+        const auto started = juce::Time::getMillisecondCounterHiRes();
+        plugin.presets.randomise();
+        slowest = std::max (slowest, juce::Time::getMillisecondCounterHiRes() - started);
+        const auto name = plugin.presets.getCurrentName();
+        auto r = render::play (plugin, render::phrase(), 6.0);
+        const auto loudness = loudest300ms (r.audio, render::sampleRate);
+        lowest = std::min (lowest, loudness);
+        highest = std::max (highest, loudness);
+        INFO (name << ": " << loudness << " dB");
+        CHECK (std::abs (loudness - targetLoudness) <= 1.5);
+    }
+    std::printf ("[levels] 24 Random sounds: from %.1f to %.1f dB (target %.1f); slowest press took %.0f ms\n", lowest, highest,
+                 targetLoudness, slowest);
+    CHECK (slowest < 1000.0); // measuring must feel like a click, even on this slow machine
 }

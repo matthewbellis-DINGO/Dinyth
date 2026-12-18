@@ -1,4 +1,5 @@
 #include "PluginProcessor.h"
+#include "LevelMeter.h"
 #include "PluginEditor.h"
 #include <map>
 
@@ -7,22 +8,35 @@ struct PluginProcessor::RawParams
 {
     explicit RawParams (juce::AudioProcessorValueTreeState& s) : state (s) {}
 
+    // (the first read of each one happens in the constructor, so the audio thread never adds to the map)
     float get (const char* id) const
     {
         auto it = cache.find (id);
         if (it == cache.end())
         {
-            auto* p = state.getRawParameterValue (id);
-            jassert (p != nullptr);
-            it = cache.emplace (id, p).first;
+            Entry e;
+            e.value = state.getRawParameterValue (id);
+            jassert (e.value != nullptr);
+            if (auto* param = state.getParameter (id))
+                e.fallback = param->convertFrom0to1 (param->getDefaultValue());
+            it = cache.emplace (id, e).first;
         }
-        return it->second != nullptr ? it->second->load() : 0.0f;
+        if (it->second.value == nullptr)
+            return 0.0f;
+        // A host could send nonsense (NaN, infinity): use the default instead
+        const auto v = it->second.value->load();
+        return std::isfinite (v) ? v : it->second.fallback;
     }
     int getInt (const char* id) const { return juce::roundToInt (get (id)); }
     bool getBool (const char* id) const { return get (id) > 0.5f; }
 
+    struct Entry
+    {
+        std::atomic<float>* value = nullptr;
+        float fallback = 0.0f;
+    };
     juce::AudioProcessorValueTreeState& state;
-    mutable std::map<const char*, std::atomic<float>*> cache;
+    mutable std::map<const char*, Entry> cache;
 };
 
 //==============================================================================
@@ -34,9 +48,53 @@ PluginProcessor::PluginProcessor()
     // Look every setting up once now, so the audio thread never has to search
     EngineParams warmUp;
     readParams (warmUp);
+    keyboardState.addListener (&keyboardListener);
+    presets.measureLevel = [] (const PresetManager::Values& values) { return measureLevel (values); };
 }
 
-PluginProcessor::~PluginProcessor() = default;
+float PluginProcessor::measureLevel (const PresetManager::Values& values)
+{
+    // Plays the test phrase through a private copy of Dinyth, away from the real one, and
+    // works out the level that puts it at the factory sounds' loudness. At 32 kHz and only as
+    // long as the phrase, so it takes a moment. (Below 32 kHz the top octave would be missing.)
+    constexpr double rate = 32000.0;
+    constexpr int block = 512;
+    PluginProcessor meter;
+    meter.presets.measureLevel = nullptr;
+    const auto startLevel = PresetManager::defaultLevelDb();
+    meter.presets.applyForMeasuring (values, startLevel);
+    meter.setPlayConfigDetails (0, 2, rate, block);
+    meter.prepareToPlay (rate, block);
+    const auto total = (int) (4.0 * rate);
+    juce::AudioBuffer<float> audio (2, total), buffer (2, block);
+    for (int start = 0; start < total; start += block)
+    {
+        const auto length = std::min (block, total - start);
+        juce::MidiBuffer midi;
+        for (auto& n : LevelMeter::phrase())
+        {
+            const auto on = (int) (n.start * rate), off = (int) ((n.start + n.length) * rate);
+            if (on >= start && on < start + length)
+                midi.addEvent (juce::MidiMessage::noteOn (1, n.note, n.velocity), on - start);
+            if (off >= start && off < start + length)
+                midi.addEvent (juce::MidiMessage::noteOff (1, n.note), off - start);
+        }
+        buffer.setSize (2, length, false, false, true);
+        buffer.clear();
+        meter.processBlock (buffer, midi);
+        audio.copyFrom (0, start, buffer, 0, 0, length);
+        audio.copyFrom (1, start, buffer, 1, 0, length);
+    }
+    const auto loudness = LevelMeter::loudestDb (audio, rate);
+    if (loudness < -90.0)
+        return startLevel; // silent (shouldn't happen): leave it alone
+    return juce::jlimit (-30.0f, 24.0f, startLevel + (float) (LevelMeter::targetDb - loudness));
+}
+
+PluginProcessor::~PluginProcessor()
+{
+    keyboardState.removeListener (&keyboardListener);
+}
 
 //==============================================================================
 const juce::String PluginProcessor::getName() const { return JucePlugin_Name; }
@@ -222,14 +280,33 @@ void PluginProcessor::processBlock (juce::AudioBuffer<float>& buffer, juce::Midi
     // Gather this block's MIDI into our own buffer (made roomy in prepareToPlay), so nothing is
     // ever swapped with or added to the host's buffer here
     incoming.clear();
+    // Back from a bypass: let go of everything (we didn't hear the keys or pedal being let go)
+    if (resumingFromBypass)
+    {
+        resumingFromBypass = false;
+        incoming.addEvent (juce::MidiMessage::allSoundOff (1), 0); // for the arp's held keys
+        engine.reset(); // the output was silent, so stopping at once can't click
+        fx.forgetTails();
+    }
     for (const auto metadata : pendingMidi)
         incoming.addEvent (metadata.getMessage(), 0);
     pendingMidi.clear();
     for (const auto metadata : midi)
         incoming.addEvent (metadata.getMessage(), metadata.samplePosition);
 
-    // The on-screen keyboard's notes join in
-    keyboardState.processNextMidiBuffer (incoming, 0, numSamples, true);
+    // The on-screen keyboard's notes join in (from a lock-free queue: never wait for the
+    // screen), and the host's notes go the other way to light up the keys
+    screenToAudio.popAll ([this] (const KeyEvent& e) {
+        incoming.addEvent (e.velocity > 0.0f ? juce::MidiMessage::noteOn (1, e.note, e.velocity) : juce::MidiMessage::noteOff (1, e.note), 0);
+    });
+    for (const auto metadata : midi)
+    {
+        const auto m = metadata.getMessage();
+        if (m.isNoteOnOrOff() && ! audioToScreen.push ({ m.getNoteNumber(), m.isNoteOn() ? m.getFloatVelocity() : 0.0f }))
+            displayMissedNotes.store (true);
+        else if ((m.isAllNotesOff() || m.isAllSoundOff()) && ! audioToScreen.push ({ -1, 0.0f }))
+            displayMissedNotes.store (true);
+    }
 
     // Read the settings all at once. While a preset is being applied (on the screen's thread),
     // keep last block's settings, so a block never hears half the old preset and half the new.
@@ -270,9 +347,36 @@ void PluginProcessor::processBlock (juce::AudioBuffer<float>& buffer, juce::Midi
                     tempo.barCount = (long long) std::floor (tempo.barStartPpq / tempo.beatsPerBar + 0.5);
             }
         }
+    // Dinyth's own clock, for when the song isn't playing. The arp, pump and synced LFO all
+    // follow it, so they stay in time with each other. It carries on from where the song
+    // stopped, and restarts on a key that starts a new phrase: one that starts the arp, or the
+    // first one after silence. That key is beat 1.
+    const auto beatsPerSample = tempo.bpm / 60.0 / getSampleRate();
     if (! tempo.isPlaying)
+    {
+        if (hostWasPlaying)
+            internalPpq = hostPpqEnd;
+        for (const auto metadata : incoming)
+            if (metadata.getMessage().isNoteOn())
+            {
+                const auto nothingHeld = ! arp.anyKeyDown() && ! arp.isRunning();
+                if (nothingHeld && (params.arpOn || engine.activeVoiceCount() == 0))
+                {
+                    tempo.restartSample = metadata.samplePosition;
+                    tempo.ppqBeforeRestart = internalPpq;
+                    internalPpq = -metadata.samplePosition * beatsPerSample;
+                }
+                break; // only the first key in a block can find nothing held
+            }
         tempo.ppqAtBlockStart = internalPpq;
-    internalPpq += numSamples * tempo.bpm / 60.0 / getSampleRate();
+        tempo.barStartPpq = std::floor (internalPpq / tempo.beatsPerBar) * tempo.beatsPerBar;
+        tempo.barCount = (long long) std::floor (internalPpq / tempo.beatsPerBar);
+    }
+    else
+        hostPpqEnd = tempo.ppqAtBlockStart + numSamples * beatsPerSample;
+    hostWasPlaying = tempo.isPlaying;
+    tempo.hasOwnClock = true;
+    internalPpq += numSamples * beatsPerSample;
 
     if (work.getNumSamples() < numSamples)
         work.setSize (2, numSamples, false, false, true);
@@ -281,9 +385,19 @@ void PluginProcessor::processBlock (juce::AudioBuffer<float>& buffer, juce::Midi
     const auto& notes = arp.process (incoming, numSamples, params, tempo);
 
     // Nothing playing, nothing coming in, and every tail long gone: skip the work
-    if (notes.isEmpty() && engine.activeVoiceCount() == 0 && quietSamples >= (int) getSampleRate())
+    // (the delay and reverb must be empty too: slow echoes can be seconds apart)
+    if (sleepAllowed && notes.isEmpty() && engine.activeVoiceCount() == 0 && quietSamples >= (int) getSampleRate()
+        && fx.isEmpty())
     {
         buffer.clear();
+        if (buffer.getNumChannels() >= 2)
+            fx.skip (buffer.getWritePointer (0), buffer.getWritePointer (1), numSamples, params, tempo);
+        else
+        {
+            juce::AudioBuffer<float> silent (work.getArrayOfWritePointers(), 2, numSamples);
+            silent.clear();
+            fx.skip (silent.getWritePointer (0), silent.getWritePointer (1), numSamples, params, tempo);
+        }
         activeVoices.store (0);
         sleeping = true;
         midi.clear();
@@ -335,6 +449,40 @@ void PluginProcessor::processBlock (juce::AudioBuffer<float>& buffer, juce::Midi
     midi.clear();
 }
 
+void PluginProcessor::KeyboardListener::handleNoteOn (juce::MidiKeyboardState*, int, int note, float velocity)
+{
+    if (! owner.showingHostNotes)
+        owner.screenToAudio.push ({ note, std::max (velocity, 0.01f) });
+}
+
+void PluginProcessor::KeyboardListener::handleNoteOff (juce::MidiKeyboardState*, int, int note, float)
+{
+    if (! owner.showingHostNotes)
+        owner.screenToAudio.push ({ note, 0.0f });
+}
+
+void PluginProcessor::updateKeyboardDisplay()
+{
+    showingHostNotes = true;
+    if (displayMissedNotes.exchange (false))
+        keyboardState.allNotesOff (0); // the queue overflowed (no screen for a while): start clean
+    audioToScreen.popAll ([this] (const KeyEvent& e) {
+        if (e.note < 0)
+            keyboardState.allNotesOff (0);
+        else if (e.velocity > 0.0f)
+            keyboardState.noteOn (1, e.note, e.velocity);
+        else
+            keyboardState.noteOff (1, e.note, 0.0f);
+    });
+    showingHostNotes = false;
+}
+
+void PluginProcessor::processBlockBypassed (juce::AudioBuffer<float>& buffer, juce::MidiBuffer&)
+{
+    buffer.clear();
+    resumingFromBypass = true;
+}
+
 void PluginProcessor::copyScope (std::vector<float>& destination)
 {
     destination.resize ((size_t) scopeSize);
@@ -361,6 +509,7 @@ void PluginProcessor::getStateInformation (juce::MemoryBlock& destData)
     state.setProperty ("editorWidth", editorWidth.load(), nullptr);
     state.setProperty ("editorHeight", editorHeight.load(), nullptr);
     state.setProperty ("presetName", presets.getCurrentName(), nullptr);
+    state.setProperty ("presetIsUser", presets.currentIsUser(), nullptr);
     state.setProperty ("presetLevel", presets.getLevelDb(), nullptr);
 
     if (auto xml = state.createXml())
@@ -376,13 +525,19 @@ void PluginProcessor::setStateInformation (const void* data, int sizeInBytes)
     auto state = juce::ValueTree::fromXml (*xml);
     editorWidth.store ((int) state.getProperty ("editorWidth", 1100));
     editorHeight.store ((int) state.getProperty ("editorHeight", 720));
-    presets.setCurrentName (state.getProperty ("presetName", "Init").toString());
-    // Projects saved before preset levels existed kept their level in Volume: no extra level
-    presets.setLevelDb ((float) (double) state.getProperty ("presetLevel", 0.0));
+    presets.setCurrentFromProject (state.getProperty ("presetName", "Init").toString(),
+                                   (bool) state.getProperty ("presetIsUser", false));
+    const auto level = (float) (double) state.getProperty ("presetLevel", 0.0);
 
-    for (auto property : { "editorWidth", "editorHeight", "presetName", "presetLevel" })
+    for (auto property : { "editorWidth", "editorHeight", "presetName", "presetIsUser", "presetLevel" })
         state.removeProperty (property, nullptr);
+
+    // All at once, like a preset load: the audio thread keeps the old settings until it's done
+    presets.changeSequence.fetch_add (1, std::memory_order_acq_rel); // odd: being changed
+    // (projects saved before preset levels existed kept their level in Volume: no extra level)
+    presets.setLevelDb (level);
     apvts.replaceState (state);
+    presets.changeSequence.fetch_add (1, std::memory_order_acq_rel); // even again
 }
 
 //==============================================================================

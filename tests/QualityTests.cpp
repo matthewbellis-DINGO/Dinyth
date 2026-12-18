@@ -381,7 +381,13 @@ namespace
         if (id.startsWith ("reverb")) add (reverbOn, 1.0f);
         if (id.startsWith ("pump")) add (pumpOn, 1.0f);
         if (id.startsWith ("drive")) add (driveOn, 1.0f);
-        if (id.startsWith ("arp")) add (arpOn, 1.0f);
+        if (id.startsWith ("arp"))
+        {
+            add (arpOn, 1.0f);
+            // Arp notes come and go in every window, each starting at a new point in its wave:
+            // a 10 ms attack keeps those starts smooth, so the fine click finder hears the move
+            add (aAttack, 0.01f);
+        }
         if (id.startsWith ("lfo") || id == pwmDepth)
         {
             add (lfoFilter, 0.3f);
@@ -439,12 +445,23 @@ namespace
         return most;
     }
 
-    double crackleScore (const Take& t, double when)
+    // The fine click finder: the biggest step (sudden jump) around `when` that isn't in the
+    // sound anyway, as dB below the sound's peak. A step of size A makes a third difference of
+    // 2A, so the extra third difference / 2 is the step. It finds steps far too small for the
+    // click score above (which misses anything under about 4%).
+    // (The windows before and after are half a second, so a slow LFO's own corners, like a
+    // saw wave's jump back, count as part of the sound.)
+    double stepDb (const Take& t, double when)
     {
-        const auto before = crackle (t, when - 0.25, when - 0.02);
-        const auto after = crackle (t, when + 0.25, when + 0.45);
-        return crackle (t, when - 0.02, when + 0.25) / std::max ({ before, after, 1.0e-9 });
+        const auto before = crackle (t, when - 0.5, when - 0.02);
+        const auto after = crackle (t, when + 0.25, when + 0.75);
+        const auto excess = crackle (t, when - 0.02, when + 0.25) - std::max (before, after);
+        float peak = 1.0e-9f;
+        for (int i = t.at (when - 0.02); i < t.at (when + 0.25); ++i)
+            peak = std::max ({ peak, std::abs (t.l[(size_t) i]), std::abs (t.r[(size_t) i]) });
+        return excess > 0.0 ? 20.0 * std::log10 (excess / 2.0 / peak) : -200.0;
     }
+    constexpr double stepLimitDb = -60.0; // a step 60 dB under the sound (0.1%) is the most allowed
 }
 
 TEST_CASE ("Key tracking follows the glide: no filter jump when a slide starts", "[quality]")
@@ -531,7 +548,8 @@ TEST_CASE ("Every setting can move while a note plays, at every sample rate", "[
             });
             const auto when = std::ceil (1.0 * setup.rate / setup.block) * setup.block / setup.rate;
             const auto score = clickScoreAuto (take, when);
-            fussy.push_back ({ crackleScore (take, when), move.id + " (" + juce::String (setup.rate / 1000.0, 1) + " kHz, " + juce::String (setup.block) + ")" });
+            fussy.push_back ({ stepDb (take, when), move.id + " " + param->getText (move.from, 20) + " -> " + param->getText (move.to, 20)
+                                                       + " (" + juce::String (setup.rate / 1000.0, 1) + " kHz, " + juce::String (setup.block) + ")" });
             results.push_back ({ score, move.id + " " + param->getText (move.from, 20) + " -> " + param->getText (move.to, 20)
                                             + " (" + juce::String (setup.rate / 1000.0, 1) + " kHz, " + juce::String (setup.block) + ")" });
         }
@@ -549,8 +567,37 @@ TEST_CASE ("Every setting can move while a note plays, at every sample rate", "[
     CHECK (failures == 0);
 
     std::sort (fussy.begin(), fussy.end(), [] (const Result& a, const Result& b) { return a.score > b.score; });
-    for (size_t k = 0; k < fussy.size() && fussy[k].score >= 3.0; ++k)
-        std::printf ("[quality] fussy click finder: %-40s %.2f\n", fussy[k].what.toRawUTF8(), fussy[k].score);
+    std::printf ("[quality] fine click finder: biggest step %.1f dB under the sound (%s), limit %.0f dB\n", fussy.front().score,
+                 fussy.front().what.toRawUTF8(), stepLimitDb);
+    for (auto& f : fussy)
+    {
+        INFO (f.what << ": a step " << f.score << " dB under the sound");
+        CHECK (f.score < stepLimitDb);
+    }
+}
+
+TEST_CASE ("The fine click finder really finds small clicks", "[quality]")
+{
+    // A clean held note, then the same with a step 50 dB under the sound added at 1 s (far too
+    // small for the click score): the finder must catch it, and must pass the clean one
+    PluginProcessor plugin;
+    cleanTone (plugin);
+    auto take = renderAt (plugin, 48000.0, 512, 2.6, { { 0.0, 2.6, 45 } });
+    float peak = 0.0f;
+    for (auto v : take.l)
+        peak = std::max (peak, std::abs (v));
+    auto stepped = take;
+    const auto size = peak * (float) std::pow (10.0, -50.0 / 20.0);
+    for (int i = take.at (1.0); i < (int) take.l.size(); ++i)
+    {
+        stepped.l[(size_t) i] += size;
+        stepped.r[(size_t) i] += size;
+    }
+    const auto clean = stepDb (take, 1.0), withStep = stepDb (stepped, 1.0);
+    std::printf ("[quality] fine click finder check: clean %.1f dB, with a -50 dB step %.1f dB\n", clean, withStep);
+    CHECK (clean < stepLimitDb);
+    CHECK (withStep > stepLimitDb);
+    CHECK (std::abs (withStep - -50.0) < 3.0);
 }
 
 TEST_CASE ("Changing preset while a chord plays doesn't click", "[quality][presets]")
@@ -887,7 +934,7 @@ TEST_CASE ("High notes stay clean at 44.1 kHz too", "[quality]")
             }
             const auto db = 10.0 * std::log10 (inharmonic / total);
             std::printf ("[quality] aliasing, C7 %s at %.1f kHz: %.1f dB\n", pulse ? "pulse" : "saw", rate / 1000.0, db);
-            CHECK (db < -40.0);
+            CHECK (db < -50.0); // measured about -53 dB: a few dB worse would fail
         }
 }
 
@@ -916,7 +963,7 @@ TEST_CASE ("Light on the CPU, and no slow-down as sounds fade to silence", "[qua
             seconds = std::min (seconds, timeIt ([&] { renderAt (plugin, rate, 512, 5.0, chord); }));
         }
         std::printf ("[quality] CPU, heaviest patch at %.1f kHz: %.1f%% of one core here\n", rate / 1000.0, seconds / 5.0 * 100.0);
-        CHECK (seconds < 1.25); // 25% of one core on this slow machine, for the heaviest patch there is
+        CHECK (seconds < 1.0); // 20% of one core on this slow machine, for the heaviest patch there is
     }
 
     // A long reverb and delay tail fading away: tiny numbers mustn't slow it down
@@ -955,4 +1002,49 @@ TEST_CASE ("Light on the CPU, and no slow-down as sounds fade to silence", "[qua
         std::printf ("[quality] CPU with no notes playing: %.2f%% of one core\n", seconds / 10.0 * 100.0);
         CHECK (seconds < 0.2); // 2%
     }
+}
+
+TEST_CASE ("A stolen voice fades out, and the new note gets its own attack", "[quality][voices]")
+{
+    // Hold 8 notes (every voice busy), then play a 9th: it takes the oldest voice. The old note
+    // must fade out quickly instead of vanishing, and the new note must start from silence with
+    // its own slow attack, exactly like a note on a free voice.
+    auto goertzel = [] (const Take& t, double from, double to, double hz) {
+        const auto s0 = t.at (from), n = t.at (to) - t.at (from);
+        const auto w = 2.0 * juce::MathConstants<double>::pi * hz / t.rate;
+        const auto c = 2.0 * std::cos (w);
+        double q1 = 0.0, q2 = 0.0;
+        for (int i = 0; i < n; ++i)
+        {
+            const auto hann = 0.5 - 0.5 * std::cos (2.0 * juce::MathConstants<double>::pi * i / (n - 1));
+            const auto q0 = c * q1 - q2 + 0.5 * (t.l[(size_t) (s0 + i)] + t.r[(size_t) (s0 + i)]) * hann;
+            q2 = q1;
+            q1 = q0;
+        }
+        return (q1 * q1 + q2 * q2 - q1 * q2 * c) / ((double) n * n);
+    };
+    const int held[8] = { 48, 52, 55, 59, 60, 64, 67, 71 };
+    const auto newHz = 440.0 * std::pow (2.0, (75 - 69) / 12.0);
+    double attackShape[2] {};
+    for (int steal = 0; steal < 2; ++steal)
+    {
+        PluginProcessor plugin;
+        set (plugin, { { Params::ID::aAttack, 1.2f }, { Params::ID::aRelease, 2.0f }, { Params::ID::cutoff, 3000.0f },
+                       { Params::ID::vintage, 0.0f } });
+        std::vector<render::Note> notes;
+        for (int i = 0; i < (steal == 1 ? 8 : 7); ++i)
+            notes.push_back ({ 0.01 * i, 5.0, held[i], 0.4f + 0.07f * (float) i });
+        notes.push_back ({ 3.0, 2.0, 75, 0.8f });
+        auto take = renderAt (plugin, 48000.0, 512, 5.5, notes);
+        // How far the new note has risen in its first 80 ms, against 1.6 s later
+        attackShape[steal] = 10.0 * std::log10 (goertzel (take, 3.0, 3.08, newHz) / goertzel (take, 4.6, 4.68, newHz));
+        if (steal == 1)
+        {
+            const auto score = clickScore (take, 3.0);
+            std::printf ("[quality] voice steal: click score %.2f; new note's first 80 ms %.1f dB (free voice %.1f dB)\n",
+                         score, attackShape[1], attackShape[0]);
+            CHECK (score < 1.5);
+        }
+    }
+    CHECK (std::abs (attackShape[1] - attackShape[0]) < 2.0);
 }

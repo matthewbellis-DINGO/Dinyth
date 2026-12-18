@@ -75,7 +75,7 @@ MainView::MainView (PluginProcessor& p)
 
     presetName.setButtonText (processor.presets.getCurrentName());
     showPage (0);
-    startTimerHz (5);
+    startTimerHz (30); // the keys light up with the host's notes
 }
 
 MainView::~MainView()
@@ -96,6 +96,7 @@ void MainView::showPage (int index)
 
 void MainView::timerCallback()
 {
+    processor.updateKeyboardDisplay(); // light up the keys the host is playing
     const auto name = processor.presets.getCurrentName();
     if (presetName.getButtonText() != name)
         presetName.setButtonText (name);
@@ -114,7 +115,7 @@ void MainView::showPresetMenu()
         juce::PopupMenu sub;
         for (int i = 0; i < (int) all.size(); ++i)
             if (all[(size_t) i].category == category)
-                sub.addItem (100 + i, all[(size_t) i].name, true, all[(size_t) i].name == processor.presets.getCurrentName());
+                sub.addItem (100 + i, all[(size_t) i].name, true, processor.presets.isCurrent (all[(size_t) i]));
         menu.addSubMenu (category, sub);
     }
     menu.addSeparator();
@@ -139,29 +140,34 @@ void MainView::savePreset()
     saveWindow->addTextEditor ("name", processor.presets.getCurrentName());
     saveWindow->addButton ("Save", 1, juce::KeyPress (juce::KeyPress::returnKey));
     saveWindow->addButton ("Cancel", 0, juce::KeyPress (juce::KeyPress::escapeKey));
-    saveWindow->enterModalState (true, juce::ModalCallbackFunction::create ([this] (int result) {
-        if (result != 1 || saveWindow == nullptr)
+    // The box reports back a moment after it closes, and the window may be gone by then
+    // (closed while the box was open): only touch it if it's still here
+    juce::Component::SafePointer<MainView> safe (this);
+    saveWindow->enterModalState (true, juce::ModalCallbackFunction::create ([safe] (int result) {
+        if (safe == nullptr)
+            return;
+        auto& self = *safe;
+        if (result != 1 || self.saveWindow == nullptr)
         {
-            saveWindow.reset();
+            self.saveWindow.reset();
             return;
         }
-        const auto name = saveWindow->getTextEditorContents ("name").trim();
-        saveWindow.reset();
+        const auto name = self.saveWindow->getTextEditorContents ("name").trim();
+        self.saveWindow.reset();
         if (! PresetManager::userFileFor (name).existsAsFile())
         {
-            processor.presets.saveUser (name);
+            self.processor.presets.saveUser (name);
             return;
         }
 
         // Never write over one of your sounds without asking
-        juce::Component::SafePointer<MainView> safe (this);
         juce::AlertWindow::showAsync (juce::MessageBoxOptions()
                                           .withIconType (juce::MessageBoxIconType::QuestionIcon)
                                           .withTitle ("Replace your sound?")
                                           .withMessage ("You already have a sound called \"" + name + "\". Replace it with this one?")
                                           .withButton ("Replace", 1)
                                           .withButton ("Cancel", 0)
-                                          .withAssociatedComponent (this),
+                                          .withAssociatedComponent (&self),
                                       [safe, name] (int answer) {
                                           if (answer == 1 && safe != nullptr)
                                               safe->processor.presets.saveUser (name);

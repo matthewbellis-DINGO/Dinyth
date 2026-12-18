@@ -63,13 +63,20 @@ namespace dsp
         void release();
         void fadeOut();  // a quick 5 ms fade (All Sound Off)
         void kill();     // instant silence (only when nothing is playing, e.g. on prepare)
+        // Takes a sounding voice for a new note (all 8 are busy): the old note fades out over
+        // `fadeSamples`, then the new one starts from silence with its own attack
+        void steal (int note, float velocity, float glideFrom, int stack, int fadeSamples);
+        bool isStealing() const { return stealLeft > 0; }
+        int stealSamplesLeft() const { return stealLeft; }
+        void startStolenNote(); // the fade has finished
 
-        bool isActive() const { return ampEnv.isActive(); }
+        bool isActive() const { return ampEnv.isActive() || stealLeft > 0; }
         bool isReleasing() const { return ampEnv.stage == Envelope::Stage::release; }
         float level() const { return (float) ampEnv.level; }
         float currentPitch() const { return pitch; }
 
-        void render (float* left, float* right, int numSamples, const VoiceChunk& chunk);
+        // Adds samples [from, numSamples) of this chunk
+        void render (float* left, float* right, int numSamples, const VoiceChunk& chunk, int from = 0);
 
         int note = -1;
         bool keyDown = false;    // the key is still held
@@ -108,6 +115,11 @@ namespace dsp
         int filterMode = -1, fadeFromMode = 0;
         float modeFade = 1.0f;
         bool fastFade = false;
+
+        // A steal in progress: the old note fading, and the note waiting to start
+        int stealLeft = 0, stealLength = 1;
+        int pendingNote = -1, pendingStack = 1;
+        float pendingVelocity = 1.0f, pendingGlide = -1.0f;
     };
 
     // The synth itself: voices, note handling (poly, mono, legato, glide), the LFO and the
@@ -175,8 +187,10 @@ namespace dsp
 
         // The LFO crossfades over a few ms whenever it would jump (retrigger, shape change,
         // locking to the song after a loop or start), so sounding notes never click
-        float lfoLast = 0.0f, lfoBlendFrom = 0.0f, lfoBlend = 1.0f;
+        float lfoLast = 0.0f, lfoBlendFrom = 0.0f, lfoBlend = 1.0f, lfoBlendStep = 1.0f / 1536.0f;
         int lastLfoShape = -1;
+        double lastLfoCycle = -1.0;
+        int stealFadeSamples = 576; // 3 ms at the voices' rate (set in prepare)
 
         std::unique_ptr<juce::dsp::Oversampling<float>> oversampler;
         juce::AudioBuffer<float> mix;
