@@ -113,7 +113,6 @@ TEST_CASE ("Tempo sync works with the song playing", "[sound][sync]")
     render::SongPlayHead song2;
     auto r2 = render::play (synced, { { 0.0, 3.0, 48 } }, 4.0, {}, &song2);
     CHECK (r2.finite);
-    CHECK (r2.peak <= 1.0f);
     CHECK (r2.rms > 0.005f);
 }
 
@@ -158,7 +157,6 @@ TEST_CASE ("Audio previews", "[preview]")
         render::SongPlayHead song;
         auto result = render::play (plugin, notes, bar * 4.0 + 2.5, {}, &song);
         CHECK (result.finite);
-        CHECK (result.peak <= 1.0f);
         render::writeWav (result.audio, folder.getChildFile (juce::String (i).paddedLeft ('0', 2) + " " + items[i].name + ".wav"));
     }
 }

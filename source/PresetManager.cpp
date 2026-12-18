@@ -34,15 +34,35 @@ juce::StringArray PresetManager::categories() const
 
 void PresetManager::setValue (const juce::String& id, float realValue)
 {
+    if (batch != nullptr)
+    {
+        batch->push_back ({ id, realValue }); // collected, then applied all at once
+        return;
+    }
     if (auto* param = apvts.getParameter (id))
         param->setValueNotifyingHost (param->convertTo0to1 (realValue));
 }
 
 void PresetManager::resetToDefaults()
 {
+    applyAll ({});
+}
+
+void PresetManager::applyAll (const std::vector<std::pair<juce::String, float>>& values)
+{
+    // Each setting goes straight from its old value to its new one, once. (Going through the
+    // defaults first would let the audio thread hear Init for a moment: the arp switching off
+    // and on, Mono flipping to Poly, and so on.)
     for (auto* param : apvts.processor.getParameters())
         if (auto* p = dynamic_cast<juce::RangedAudioParameter*> (param))
-            p->setValueNotifyingHost (p->getDefaultValue());
+        {
+            auto target = p->getDefaultValue();
+            for (auto& [id, value] : values)
+                if (id == p->getParameterID())
+                    target = p->convertTo0to1 (value);
+            if (! juce::approximatelyEqual (p->getValue(), target))
+                p->setValueNotifyingHost (target);
+        }
 }
 
 void PresetManager::loadInit()
@@ -57,9 +77,7 @@ void PresetManager::loadFactory (int index)
     if (index < 0 || index >= (int) factory.size())
         return;
 
-    resetToDefaults();
-    for (auto& [id, value] : factory[(size_t) index].values)
-        setValue (id, value);
+    applyAll (factory[(size_t) index].values);
     currentName = factory[(size_t) index].name;
 }
 
@@ -69,13 +87,10 @@ bool PresetManager::loadUserFile (const juce::File& file)
     if (xml == nullptr || ! xml->hasTagName ("DinythPreset"))
         return false;
 
-    resetToDefaults();
+    std::vector<std::pair<juce::String, float>> values;
     for (auto* child : xml->getChildWithTagNameIterator ("Param"))
-    {
-        const auto id = child->getStringAttribute ("id");
-        if (auto* param = apvts.getParameter (id))
-            param->setValueNotifyingHost (param->convertTo0to1 ((float) child->getDoubleAttribute ("value")));
-    }
+        values.push_back ({ child->getStringAttribute ("id"), (float) child->getDoubleAttribute ("value") });
+    applyAll (values);
     currentName = file.getFileNameWithoutExtension();
     return true;
 }
@@ -138,7 +153,9 @@ void PresetManager::randomise()
     auto r = [this] (float lo, float hi) { return lo + (hi - lo) * random.nextFloat(); };
     auto chance = [this] (float p) { return random.nextFloat() < p; };
 
-    resetToDefaults();
+    // Collect the whole sound first, then set every knob once (see applyAll)
+    std::vector<std::pair<juce::String, float>> values;
+    batch = &values;
 
     // First pick what kind of sound it is, then shape the details to suit it
     enum Kind { pad, pluck, bass, lead, keys };
@@ -254,5 +271,7 @@ void PresetManager::randomise()
         setValue (driveAmount, r (0.1f, 0.5f));
     }
 
+    batch = nullptr;
+    applyAll (values);
     currentName = "Random " + juce::String (random.nextInt ({ 100, 1000 }));
 }

@@ -61,6 +61,9 @@ public:
     void copyScope (std::vector<float>& destination);
     int getActiveVoices() const { return activeVoices.load(); }
     int getArpNote() const { return arp.playingNote(); }
+    float getLfoFade() const { return lfoFade.load(); }
+    // The most the safety limiter had to turn the sound down since the last call (dB)
+    float takeLimiterReductionDb() { return limiterReductionDb.exchange (0.0f); }
 
     // Fills `p` from the settings (public so the tests can use it)
     void readParams (EngineParams& p) const;
@@ -74,11 +77,14 @@ private:
     dsp::FxChain fx;
     EngineParams params;
     juce::AudioBuffer<float> work;
+    juce::MidiBuffer pendingMidi; // notes that came in a block with no samples, played at the start of the next
+    juce::MidiBuffer incoming;    // this block's MIDI: pending + host + on-screen keyboard (ours, never the host's)
 
     static constexpr int scopeSize = 2048;
-    std::vector<float> scopeBuffer = std::vector<float> (scopeSize, 0.0f);
+    std::vector<std::atomic<float>> scopeBuffer = std::vector<std::atomic<float>> (scopeSize); // read by the screen while audio writes
     std::atomic<int> scopeWrite { 0 };
     std::atomic<int> activeVoices { 0 };
+    std::atomic<float> lfoFade { 1.0f }, limiterReductionDb { 0.0f };
     double internalPpq = 0.0;
 
     std::atomic<int> editorWidth { 1100 }, editorHeight { 720 };

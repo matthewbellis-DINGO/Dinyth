@@ -124,6 +124,7 @@ namespace dsp
             writePos = 0;
         }
         void clear() { std::fill (buffer.begin(), buffer.end(), 0.0f); }
+        int size() const { return (int) buffer.size(); }
 
         void push (float x)
         {

@@ -53,9 +53,11 @@ public:
 private:
     void setValue (const juce::String& id, float realValue);
     void resetToDefaults();
+    void applyAll (const std::vector<std::pair<juce::String, float>>& values);
     void step (int direction);
 
     juce::AudioProcessorValueTreeState& apvts;
     juce::String currentName { "Init" };
+    std::vector<std::pair<juce::String, float>>* batch = nullptr;
     juce::Random random;
 };

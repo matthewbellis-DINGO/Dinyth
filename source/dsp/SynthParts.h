@@ -124,18 +124,19 @@ namespace dsp
     {
         enum class Stage { idle, attack, decay, release };
         Stage stage = Stage::idle;
-        float level = 0.0f;
-        float attackCoef = 0.0f, decayCoef = 0.0f, releaseCoef = 0.0f, sustain = 1.0f;
+        // double: at 192 kHz a 10 s stage moves less per sample than a float can show
+        double level = 0.0;
+        double attackCoef = 0.0, decayCoef = 0.0, releaseCoef = 0.0, sustain = 1.0;
 
-        static constexpr float attackTarget = 1.3f;
+        static constexpr double attackTarget = 1.3;
 
         void setTimes (float attack, float decay, float sustainLevel, float release, float sampleRate)
         {
             // attack: reaches 1.0 in `attack` seconds while heading for 1.3
-            attackCoef = std::exp (-1.4663f / (std::max (attack, 0.0005f) * sampleRate));
+            attackCoef = std::exp (-1.4663 / (std::max (attack, 0.0005f) * (double) sampleRate));
             // decay and release: 99% of the way there in the given time
-            decayCoef = std::exp (-4.6f / (std::max (decay, 0.001f) * sampleRate));
-            releaseCoef = std::exp (-4.6f / (std::max (release, 0.001f) * sampleRate));
+            decayCoef = std::exp (-4.6 / (std::max (decay, 0.001f) * (double) sampleRate));
+            releaseCoef = std::exp (-4.6 / (std::max (release, 0.001f) * (double) sampleRate));
             sustain = sustainLevel;
         }
 
@@ -148,7 +149,7 @@ namespace dsp
         void kill()
         {
             stage = Stage::idle;
-            level = 0.0f;
+            level = 0.0;
         }
         bool isActive() const { return stage != Stage::idle; }
 
@@ -159,9 +160,9 @@ namespace dsp
                 case Stage::idle: break;
                 case Stage::attack:
                     level = attackTarget + (level - attackTarget) * attackCoef;
-                    if (level >= 1.0f)
+                    if (level >= 1.0)
                     {
-                        level = 1.0f;
+                        level = 1.0;
                         stage = Stage::decay;
                     }
                     break;
@@ -170,14 +171,14 @@ namespace dsp
                     break;
                 case Stage::release:
                     level *= releaseCoef;
-                    if (level < 0.0001f)
+                    if (level < 0.0001)
                     {
-                        level = 0.0f;
+                        level = 0.0;
                         stage = Stage::idle;
                     }
                     break;
             }
-            return level;
+            return (float) level;
         }
     };
 

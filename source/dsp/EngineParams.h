@@ -45,6 +45,7 @@ struct EngineParams
     int arpMode = 0, arpRate = 3, arpOctaves = 1;
     float arpGate = 0.6f, arpSwing = 0.0f;
     bool arpHold = false;
+    bool arpWasRunning = false; // not a knob: the arp was already playing a pattern before this block
 
     // Effects
     bool driveOn = false;
@@ -75,4 +76,7 @@ struct TempoInfo
     double bpm = 120.0;
     double ppqAtBlockStart = 0.0; // position in beats (quarter notes)
     bool isPlaying = false;
+    double beatsPerBar = 4.0;     // from the time signature (3/4 = 3, 6/8 = 3)
+    double barStartPpq = 0.0;     // where the current bar began
+    long long barCount = 0;       // which bar that is (for LFO cycles several bars long)
 };

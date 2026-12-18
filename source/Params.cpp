@@ -310,7 +310,7 @@ namespace Params
         addFloat (layout, ID::macroMotion, "Macro Motion", 0.0f, 1.0f, 0.0f, Unit::percent);
         addFloat (layout, ID::macroSpace, "Macro Space", 0.0f, 1.0f, 0.0f, Unit::percent);
         addFloat (layout, ID::macroCharacter, "Macro Character", 0.0f, 1.0f, 0.0f, Unit::percent);
-        addFloat (layout, ID::masterVolume, "Volume", -30.0f, 12.0f, 0.0f, Unit::decibels);
+        addFloat (layout, ID::masterVolume, "Volume", -30.0f, 12.0f, -2.5f, Unit::decibels); // -2.5: Init at the same loudness as the presets
 
         return layout;
     }

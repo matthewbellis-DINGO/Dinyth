@@ -1,0 +1,431 @@
+#include "helpers/render_helpers.h"
+#include <catch2/catch_test_macros.hpp>
+#include <atomic>
+#include <cstdio>
+#include <cstdlib>
+#include <new>
+
+// The odd things real hosts do, and real-time safety: the audio thread must never allocate.
+
+//==============================================================================
+// Every allocation in the test program goes through here, so we can count the ones made while
+// the plugin is processing audio (on this thread only)
+namespace
+{
+    thread_local bool countingHere = false;
+    std::atomic<long> allocationsWhileProcessing { 0 };
+
+    void* allocate (std::size_t size)
+    {
+        if (countingHere)
+            allocationsWhileProcessing.fetch_add (1, std::memory_order_relaxed);
+        if (auto* p = std::malloc (size == 0 ? 1 : size))
+            return p;
+        throw std::bad_alloc();
+    }
+}
+
+#if defined(__GLIBC__)
+// On Linux, also catch plain malloc/realloc/calloc: JUCE's own buffers (HeapBlock, behind
+// AudioBuffer and MidiBuffer) use those, not operator new
+extern "C" void* __libc_malloc (std::size_t);
+extern "C" void* __libc_realloc (void*, std::size_t);
+extern "C" void* __libc_calloc (std::size_t, std::size_t);
+extern "C" void* malloc (std::size_t size)
+{
+    if (countingHere)
+        allocationsWhileProcessing.fetch_add (1, std::memory_order_relaxed);
+    return __libc_malloc (size);
+}
+extern "C" void* realloc (void* p, std::size_t size)
+{
+    if (countingHere)
+        allocationsWhileProcessing.fetch_add (1, std::memory_order_relaxed);
+    return __libc_realloc (p, size);
+}
+extern "C" void* calloc (std::size_t n, std::size_t size)
+{
+    if (countingHere)
+        allocationsWhileProcessing.fetch_add (1, std::memory_order_relaxed);
+    return __libc_calloc (n, size);
+}
+#endif
+
+void* operator new (std::size_t size) { return allocate (size); }
+void* operator new[] (std::size_t size) { return allocate (size); }
+void operator delete (void* p) noexcept { std::free (p); }
+void operator delete[] (void* p) noexcept { std::free (p); }
+void operator delete (void* p, std::size_t) noexcept { std::free (p); }
+void operator delete[] (void* p, std::size_t) noexcept { std::free (p); }
+
+namespace
+{
+    // One block, counting any allocation the plugin makes while it runs
+    void processCounting (PluginProcessor& plugin, juce::AudioBuffer<float>& buffer, juce::MidiBuffer& midi)
+    {
+        countingHere = true;
+        plugin.processBlock (buffer, midi);
+        countingHere = false;
+    }
+
+    float level (const juce::AudioBuffer<float>& b)
+    {
+        return b.getNumSamples() > 0 ? b.getRMSLevel (0, 0, b.getNumSamples()) : 0.0f;
+    }
+
+    struct NoPositionPlayHead : juce::AudioPlayHead
+    {
+        juce::Optional<PositionInfo> getPosition() const override
+        {
+            PositionInfo info; // "playing", with a tempo but no song position
+            info.setIsPlaying (true);
+            info.setBpm (124.0);
+            return info;
+        }
+    };
+}
+
+TEST_CASE ("The audio thread never allocates memory", "[host][realtime]")
+{
+    // Every factory preset, the arp with the song playing, knobs and presets changing between
+    // blocks, odd block sizes, panic messages: none of it may allocate while processing
+    long total = 0;
+    juce::String where;
+    juce::Random random (7);
+    for (int i = 0; i < (int) factoryPresets().size(); ++i)
+    {
+        PluginProcessor plugin;
+        plugin.presets.loadFactory (i);
+        render::SongPlayHead song;
+        plugin.setPlayHead (&song);
+        plugin.setPlayConfigDetails (0, 2, 48000.0, 512);
+        plugin.prepareToPlay (48000.0, 512);
+        juce::AudioBuffer<float> buffer (2, 512);
+        juce::MidiBuffer midi; // a small host buffer, as a host might hand over
+
+        const auto before = allocationsWhileProcessing.load();
+        for (int block = 0; block < 400; ++block)
+        {
+            const auto length = block % 7 == 0 ? 1 + random.nextInt (512) : 512;
+            buffer.setSize (2, length, false, false, true);
+            buffer.clear();
+            midi.clear();
+            if (block % 40 == 1)
+                for (auto n : { 48, 52, 55, 59 })
+                    midi.addEvent (juce::MidiMessage::noteOn (1, n, 0.8f), 0);
+            if (block % 40 == 30)
+                for (auto n : { 48, 52, 55, 59 })
+                    midi.addEvent (juce::MidiMessage::noteOff (1, n), length - 1);
+            if (block == 200)
+                midi.addEvent (juce::MidiMessage::allNotesOff (1), 0);
+            if (block == 250)
+                midi.addEvent (juce::MidiMessage::pitchWheel (1, 12000), 0);
+            if (block % 50 == 25) // a knob moves (on the "message thread", between blocks)
+                render::setParam (plugin, Params::ID::cutoff, 300.0f + 50.0f * (float) (block % 100));
+            if (block == 300)
+                plugin.presets.loadFactory ((i + 1) % (int) factoryPresets().size());
+            song.playing = block < 330;
+            song.ppq = block * 512.0 / 48000.0 * song.bpm / 60.0;
+
+            processCounting (plugin, buffer, midi); // from the very first block
+        }
+        const auto made = allocationsWhileProcessing.load() - before;
+        if (made > 0 && where.isEmpty())
+            where = factoryPresets()[(size_t) i].name;
+        total += made;
+    }
+    std::printf ("[host] allocations on the audio thread: %ld%s%s\n", total, where.isEmpty() ? "" : ", first in ", where.toRawUTF8());
+    CHECK (total == 0);
+}
+
+TEST_CASE ("Odd host behaviour doesn't break it", "[host]")
+{
+    SECTION ("Blocks bigger than the host promised")
+    {
+        PluginProcessor plugin;
+        plugin.setPlayConfigDetails (0, 2, 48000.0, 256);
+        plugin.prepareToPlay (48000.0, 256);
+        juce::AudioBuffer<float> buffer (2, 4096);
+        juce::MidiBuffer midi;
+        midi.addEvent (juce::MidiMessage::noteOn (1, 60, 0.8f), 100);
+        const auto before = allocationsWhileProcessing.load();
+        for (int b = 0; b < 4; ++b)
+        {
+            buffer.clear();
+            processCounting (plugin, buffer, midi);
+            midi.clear();
+        }
+        const auto made = allocationsWhileProcessing.load() - before;
+        CHECK (level (buffer) > 0.01f);
+        CHECK (made == 0);
+    }
+
+    SECTION ("Mono output")
+    {
+        PluginProcessor plugin;
+        plugin.setPlayConfigDetails (0, 1, 48000.0, 512);
+        plugin.prepareToPlay (48000.0, 512);
+        juce::AudioBuffer<float> buffer (1, 512);
+        juce::MidiBuffer midi;
+        midi.addEvent (juce::MidiMessage::noteOn (1, 60, 0.8f), 0);
+        float most = 0.0f;
+        for (int b = 0; b < 20; ++b)
+        {
+            buffer.clear();
+            plugin.processBlock (buffer, midi);
+            midi.clear();
+            most = std::max (most, level (buffer));
+        }
+        CHECK (most > 0.01f);
+    }
+
+    SECTION ("Notes in blocks with no samples still play and still stop")
+    {
+        PluginProcessor plugin;
+        plugin.setPlayConfigDetails (0, 2, 48000.0, 512);
+        plugin.prepareToPlay (48000.0, 512);
+        juce::AudioBuffer<float> empty (2, 0), buffer (2, 512);
+        juce::MidiBuffer midi;
+        midi.addEvent (juce::MidiMessage::noteOn (1, 60, 0.8f), 0);
+        plugin.processBlock (empty, midi);
+        midi.clear();
+        float heard = 0.0f;
+        for (int b = 0; b < 20; ++b)
+        {
+            buffer.clear();
+            plugin.processBlock (buffer, midi);
+            heard = std::max (heard, level (buffer));
+        }
+        CHECK (heard > 0.01f);
+        midi.addEvent (juce::MidiMessage::noteOff (1, 60), 0);
+        plugin.processBlock (empty, midi);
+        midi.clear();
+        for (int b = 0; b < 200; ++b)
+        {
+            buffer.clear();
+            plugin.processBlock (buffer, midi);
+        }
+        CHECK (plugin.getActiveVoices() == 0);
+    }
+
+    SECTION ("MIDI stamped past the end of the block (a host bug) isn't lost")
+    {
+        PluginProcessor plugin;
+        plugin.setPlayConfigDetails (0, 2, 48000.0, 512);
+        plugin.prepareToPlay (48000.0, 512);
+        juce::AudioBuffer<float> buffer (2, 512);
+        juce::MidiBuffer midi;
+        midi.addEvent (juce::MidiMessage::noteOn (1, 60, 0.8f), 700);
+        buffer.clear();
+        plugin.processBlock (buffer, midi);
+        midi.clear();
+        CHECK (plugin.getActiveVoices() == 1);
+        midi.addEvent (juce::MidiMessage::noteOff (1, 60), 9000);
+        plugin.processBlock (buffer, midi);
+        midi.clear();
+        for (int b = 0; b < 200; ++b)
+        {
+            buffer.clear();
+            plugin.processBlock (buffer, midi);
+        }
+        CHECK (plugin.getActiveVoices() == 0);
+    }
+
+    SECTION ("Preparing again in the middle of a note")
+    {
+        PluginProcessor plugin;
+        plugin.setPlayConfigDetails (0, 2, 48000.0, 512);
+        plugin.prepareToPlay (48000.0, 512);
+        juce::AudioBuffer<float> buffer (2, 512);
+        juce::MidiBuffer midi;
+        midi.addEvent (juce::MidiMessage::noteOn (1, 60, 0.8f), 0);
+        plugin.processBlock (buffer, midi);
+        midi.clear();
+        plugin.prepareToPlay (44100.0, 128); // the user changed the sample rate in Waveform
+        bool finite = true;
+        for (int b = 0; b < 100; ++b)
+        {
+            buffer.setSize (2, 128, false, false, true);
+            buffer.clear();
+            plugin.processBlock (buffer, midi);
+            for (int i = 0; i < 128; ++i)
+                finite = finite && std::isfinite (buffer.getSample (0, i));
+        }
+        CHECK (finite);
+        CHECK (plugin.getActiveVoices() == 0); // the old note doesn't hang on
+    }
+
+    SECTION ("Playing, but the host gives no song position")
+    {
+        PluginProcessor plugin;
+        render::setParam (plugin, Params::ID::arpOn, 1.0f);
+        NoPositionPlayHead head;
+        plugin.setPlayHead (&head);
+        plugin.setPlayConfigDetails (0, 2, 48000.0, 512);
+        plugin.prepareToPlay (48000.0, 512);
+        juce::AudioBuffer<float> buffer (2, 512);
+        juce::MidiBuffer midi;
+        midi.addEvent (juce::MidiMessage::noteOn (1, 48, 0.8f), 0);
+        midi.addEvent (juce::MidiMessage::noteOn (1, 55, 0.8f), 0);
+        int changes = 0, last = -1;
+        for (int b = 0; b < 200; ++b)
+        {
+            buffer.clear();
+            plugin.processBlock (buffer, midi);
+            midi.clear();
+            const auto n = plugin.getArpNote();
+            if (n >= 0 && n != last)
+                ++changes;
+            last = n;
+        }
+        // About 2.1 s of 1/16ths at 124 BPM is about 17 notes; a block-by-block reset would be 200
+        CHECK (changes > 10);
+        CHECK (changes < 25);
+    }
+}
+
+TEST_CASE ("The arp behaves when you switch it on, tie notes, or use the LFO delay", "[host][sound]")
+{
+    SECTION ("Switching the arp on while holding a chord starts it straight away")
+    {
+        PluginProcessor plugin;
+        int heard = 0;
+        render::play (plugin, { { 0.0, 2.0, 48 }, { 0.0, 2.0, 52 }, { 0.0, 2.0, 55 } }, 2.0, [&] (int block) {
+            if (block == 50)
+                render::setParam (plugin, Params::ID::arpOn, 1.0f);
+            if (block > 50 && plugin.getArpNote() >= 0)
+                ++heard;
+        });
+        CHECK (heard > 20);
+    }
+
+    SECTION ("A 100% gate with Legato slides from note to note without restarting")
+    {
+        auto steadiness = [] (float gate, float swing = 0.0f) {
+            PluginProcessor plugin;
+            render::setParam (plugin, Params::ID::arpOn, 1.0f);
+            render::setParam (plugin, Params::ID::arpGate, gate);
+            render::setParam (plugin, Params::ID::arpSwing, swing);
+            render::setParam (plugin, Params::ID::arpRate, 1.0f); // 1/8
+            render::setParam (plugin, Params::ID::voiceMode, 2.0f); // Legato
+            render::setParam (plugin, Params::ID::aRelease, 0.02f);
+            auto r = render::play (plugin, { { 0.0, 3.0, 48 }, { 0.0, 3.0, 55 }, { 0.0, 3.0, 60 } }, 3.0);
+            // The quietest 10 ms during the pattern, compared with the loudest
+            float lo = 1.0f, hi = 0.0f;
+            const auto window = 480;
+            for (int start = 24000; start + window < 132000; start += window)
+            {
+                const auto rms = r.audio.getRMSLevel (0, start, window);
+                lo = std::min (lo, rms);
+                hi = std::max (hi, rms);
+            }
+            return lo / hi;
+        };
+        CHECK (steadiness (1.0f) > 0.5f);  // tied: never dips
+        CHECK (steadiness (1.0f, 0.6f) > 0.5f); // still tied with swing
+        CHECK (steadiness (0.6f) < 0.2f);  // a normal gate does leave gaps (so the test can tell)
+    }
+
+    SECTION ("The LFO delay keeps fading in while the arp plays")
+    {
+        PluginProcessor plugin;
+        render::setParam (plugin, Params::ID::arpOn, 1.0f);
+        render::setParam (plugin, Params::ID::lfoDelay, 1.0f);
+        render::setParam (plugin, Params::ID::lfoPitch, 0.3f);
+        float fadeAtEnd = 0.0f;
+        render::play (plugin, { { 0.0, 2.0, 48 }, { 0.0, 2.0, 55 } }, 1.8, [&] (int) { fadeAtEnd = plugin.getLfoFade(); });
+        CHECK (fadeAtEnd > 0.9f);
+    }
+}
+
+TEST_CASE ("Slow LFOs and long envelopes keep their timing at every internal rate", "[host][sound]")
+{
+    // The voices run at 176.4 or 192 kHz, where a slow change is tiny per sample
+    for (auto rate : { 88200.0f, 96000.0f, 176400.0f, 192000.0f })
+    {
+        dsp::Lfo lfo;
+        const auto hz = 0.05;
+        int wraps = 0;
+        double last = 0.0;
+        const auto total = (long long) (60.0 * rate); // a minute: three cycles
+        for (long long i = 0; i < total; ++i)
+        {
+            lfo.process (dsp::Lfo::sawUp, hz / rate);
+            if (lfo.phase < last)
+                ++wraps;
+            last = lfo.phase;
+        }
+        const auto measured = (wraps + lfo.phase) / 60.0;
+        INFO (rate << " Hz");
+        CHECK (std::abs (measured / hz - 1.0) < 0.001);
+
+        dsp::Envelope env;
+        env.setTimes (10.0f, 1.0f, 1.0f, 1.0f, rate);
+        env.noteOn();
+        long long samples = 0;
+        while (env.stage == dsp::Envelope::Stage::attack && samples < (long long) (30.0 * rate))
+        {
+            env.process();
+            ++samples;
+        }
+        CHECK (std::abs ((double) samples / rate / 10.0 - 1.0) < 0.002);
+    }
+}
+
+TEST_CASE ("Bar-long LFO cycles follow the time signature", "[host][tempo]")
+{
+    // 3/4 at 120 BPM: a "1 bar" square LFO on the volume switches on at every bar (3 beats)
+    struct WaltzPlayHead : juce::AudioPlayHead
+    {
+        double ppq = 0.0;
+        juce::Optional<PositionInfo> getPosition() const override
+        {
+            PositionInfo info;
+            info.setIsPlaying (true);
+            info.setBpm (120.0);
+            info.setPpqPosition (ppq);
+            info.setTimeSignature (juce::AudioPlayHead::TimeSignature { 3, 4 });
+            info.setPpqPositionOfLastBarStart (std::floor (ppq / 3.0) * 3.0);
+            info.setBarCount ((int64_t) std::floor (ppq / 3.0));
+            return info;
+        }
+    };
+    PluginProcessor plugin;
+    for (auto [id, v] : std::vector<std::pair<const char*, float>> {
+             { Params::ID::lfoSync, 1.0f }, { Params::ID::lfoShape, 4.0f }, { Params::ID::lfoDivision, 2.0f },
+             { Params::ID::lfoAmp, 1.0f }, { Params::ID::cutoff, 18000.0f }, { Params::ID::filterEnv, 0.0f },
+             { Params::ID::vintage, 0.0f }, { Params::ID::aAttack, 0.001f } })
+        render::setParam (plugin, id, v);
+    WaltzPlayHead head;
+    plugin.setPlayHead (&head);
+    plugin.setPlayConfigDetails (0, 2, 48000.0, 480);
+    plugin.prepareToPlay (48000.0, 480);
+    const auto total = 48000 * 8; // 16 beats
+    std::vector<float> level ((size_t) total);
+    juce::AudioBuffer<float> buffer (2, 480);
+    for (int start = 0; start < total; start += 480)
+    {
+        buffer.clear();
+        juce::MidiBuffer midi;
+        if (start == 0)
+            midi.addEvent (juce::MidiMessage::noteOn (1, 96, 0.9f), 0);
+        head.ppq = start / 48000.0 * 2.0;
+        plugin.processBlock (buffer, midi);
+        for (int i = 0; i < 480; ++i)
+            level[(size_t) (start + i)] = std::abs (buffer.getSample (0, i));
+    }
+    // A bar is 3 beats = 72000 samples; the sound is on for the first half of each bar
+    auto loudness = [&] (int from, int to) {
+        float most = 0.0f;
+        for (int i = from; i < to; ++i)
+            most = std::max (most, level[(size_t) i]);
+        return most;
+    };
+    for (int bar = 1; bar < 5; ++bar)
+    {
+        const auto start = bar * 72000;
+        INFO ("Bar " << bar);
+        CHECK (loudness (start + 2000, start + 30000) > 0.05f);        // on in its first half
+        CHECK (loudness (start + 40000, start + 70000) < 0.01f);       // off in its second half
+    }
+}

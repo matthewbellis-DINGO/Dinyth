@@ -94,6 +94,8 @@ namespace dsp
     {
         sampleRate = rate;
         wet.setTime (0.03f, sampleRate);
+        octaves.setTime (0.04f, sampleRate);
+        feedbackAmount.setTime (0.04f, sampleRate);
         reset();
     }
 
@@ -104,6 +106,7 @@ namespace dsp
                 s = 0.0f;
         lastOut[0] = lastOut[1] = 0.0f;
         wet.reset (0.0f);
+        firstBlock = true;
     }
 
     void Phaser::process (float* left, float* right, int numSamples, float rate, float depth, float feedback, float mix, bool on)
@@ -112,24 +115,32 @@ namespace dsp
             return;
 
         const auto step = rate / sampleRate;
-        const auto octaves = 0.5f + depth * 5.0f;
+        const auto octavesTarget = 0.5f + depth * 5.0f;
         const auto minHz = 160.0f;
         const auto maxHz = 0.45f * sampleRate;
+        if (firstBlock)
+        {
+            octaves.reset (octavesTarget);
+            feedbackAmount.reset (feedback);
+            firstBlock = false;
+        }
 
         for (int i = 0; i < numSamples; ++i)
         {
             const auto w = wet.process (on ? mix : 0.0f);
+            const auto sweep = octaves.process (octavesTarget);
+            const auto fb = feedbackAmount.process (feedback);
             for (int ch = 0; ch < 2; ++ch)
             {
                 auto* data = ch == 0 ? left : right;
                 // The right side sweeps a quarter-turn behind the left, for width
                 const auto lfo = std::sin (twoPi * (phase + (float) ch * 0.25f));
-                const auto hz = std::min (maxHz, minHz * std::exp2 (octaves * (0.5f + 0.5f * lfo)));
+                const auto hz = std::min (maxHz, minHz * std::exp2 (sweep * (0.5f + 0.5f * lfo)));
                 const auto t = std::tan (pi * hz / sampleRate);
                 const auto a = (t - 1.0f) / (t + 1.0f);
 
                 const auto x = data[i];
-                auto y = x + softClip (feedback * lastOut[ch]);
+                auto y = x + softClip (fb * lastOut[ch]);
                 for (auto& s : state[ch])
                 {
                     const auto out = a * y + s;
@@ -228,11 +239,15 @@ namespace dsp
     {
         sampleRate = rate;
         for (auto& l : line)
-            l.setMaxSamples ((int) (4.2f * sampleRate));
+            l.setMaxSamples ((int) (8.2f * sampleRate)); // a 1/2 note down to 15 BPM
         for (auto& c : lowCut)
             c.setCutoff (120.0f, sampleRate);
         time.setTime (0.08f, sampleRate);
         wet.setTime (0.03f, sampleRate);
+        inputGain.setTime (0.01f, sampleRate);
+        feedbackAmount.setTime (0.03f, sampleRate);
+        toneKnob.setTime (0.03f, sampleRate);
+        pingPongAmount.setTime (0.03f, sampleRate);
         reset();
     }
 
@@ -245,54 +260,104 @@ namespace dsp
         for (auto& c : lowCut)
             c.reset();
         wet.reset (0.0f);
+        inputGain.reset (0.0f);
         firstBlock = true;
+        crossfade = 1.0f;
+        tunedTone = -1.0f;
+        samplesSinceOff = 1 << 30;
     }
 
     void StereoDelay::process (float* left, float* right, int numSamples, float delaySeconds, float feedback,
                                float toneAmount, float mix, bool pingPong, bool on)
     {
-        const auto targetSamples = juce::jlimit (2.0f, 4.0f * sampleRate, delaySeconds * sampleRate);
+        const auto targetSamples = juce::jlimit (2.0f, 8.0f * sampleRate, delaySeconds * sampleRate);
         if (firstBlock)
         {
             time.reset (targetSamples);
+            headTarget = targetSamples;
+            feedbackAmount.reset (feedback);
+            toneKnob.reset (toneAmount);
+            pingPongAmount.reset (pingPong ? 1.0f : 0.0f);
             firstBlock = false;
         }
-        if (! on && wet.value < 0.0001f)
+        if (crossfade >= 1.0f)
         {
-            // Switched off: empty the echoes once, so switching back on starts clean
-            if (hasEchoes)
+            if (std::abs (targetSamples - headTarget) > 0.03f * headTarget)
             {
-                for (auto& l : line)
-                    l.clear();
-                hasEchoes = false;
+                // A new note value: fade from where the echoes are now to the new time
+                fadeFromTime = time.value;
+                time.reset (targetSamples);
+                crossfade = 0.0f;
+            }
+            headTarget = targetSamples; // small changes (tempo drifting) just glide
+        }
+        // (a change during a crossfade waits until it has finished, so nothing ever steps)
+        const auto crossfadeStep = 1.0f / (0.06f * sampleRate);
+
+        if (! on && wet.value < 0.0001f && inputGain.value < 0.0001f)
+        {
+            // Switched off. Feed the lines silence until they're empty (a little each block,
+            // never a big clear all at once), so switching back on starts clean.
+            if (samplesSinceOff < line[0].size())
+            {
+                for (int i = 0; i < numSamples; ++i)
+                {
+                    line[0].push (0.0f);
+                    line[1].push (0.0f);
+                }
+                samplesSinceOff += numSamples;
+                if (samplesSinceOff >= line[0].size())
+                {
+                    for (auto& d : damp)
+                        d.reset();
+                    for (auto& c : lowCut)
+                        c.reset();
+                }
             }
             return;
         }
-        hasEchoes = true;
-
-        const auto toneHz = 1500.0f * std::pow (12.0f, toneAmount);
-        for (auto& d : damp)
-            d.setCutoff (toneHz, sampleRate);
+        samplesSinceOff = 0;
 
         for (int i = 0; i < numSamples; ++i)
         {
             const auto w = wet.process (on ? mix : 0.0f);
-            const auto d = time.process (targetSamples);
-            const auto echoLeft = lowCut[0].process (damp[0].process (line[0].read (d)));
-            const auto echoRight = lowCut[1].process (damp[1].process (line[1].read (d)));
-            const auto inLeft = on ? left[i] : 0.0f;
-            const auto inRight = on ? right[i] : 0.0f;
+            const auto in = inputGain.process (on ? 1.0f : 0.0f); // the input fades in and out too
+            const auto fb = feedbackAmount.process (feedback);
+            const auto pp = pingPongAmount.process (pingPong ? 1.0f : 0.0f);
+            const auto tone = toneKnob.process (toneAmount);
+            if ((toneClock++ & 15) == 0 && std::abs (tone - tunedTone) > 1.0e-6f)
+            {
+                tunedTone = tone;
+                const auto toneHz = 1500.0f * std::pow (12.0f, tone);
+                for (auto& d : damp)
+                    d.setCutoff (toneHz, sampleRate);
+            }
 
-            if (pingPong)
+            const auto d = time.process (headTarget);
+            auto rawLeft = line[0].read (d);
+            auto rawRight = line[1].read (d);
+            if (crossfade < 1.0f)
             {
-                line[0].push (0.5f * (inLeft + inRight) + softClip (feedback * echoRight));
-                line[1].push (softClip (feedback * echoLeft));
+                // Equal-power: the old and new echoes don't line up, so their powers add
+                const auto newGain = std::sin (crossfade * pi * 0.5f);
+                const auto oldGain = std::cos (crossfade * pi * 0.5f);
+                rawLeft = rawLeft * newGain + line[0].read (fadeFromTime) * oldGain;
+                rawRight = rawRight * newGain + line[1].read (fadeFromTime) * oldGain;
+                crossfade = std::min (1.0f, crossfade + crossfadeStep);
             }
-            else
-            {
-                line[0].push (inLeft + softClip (feedback * echoLeft));
-                line[1].push (inRight + softClip (feedback * echoRight));
-            }
+            const auto echoLeft = lowCut[0].process (damp[0].process (rawLeft));
+            const auto echoRight = lowCut[1].process (damp[1].process (rawRight));
+            const auto inLeft = left[i] * in;
+            const auto inRight = right[i] * in;
+
+            // Straight (each side echoes itself) and ping-pong (bouncing across), blended so
+            // flipping the switch glides from one to the other
+            const auto straightLeft = inLeft + softClip (fb * echoLeft);
+            const auto straightRight = inRight + softClip (fb * echoRight);
+            const auto bounceLeft = 0.5f * (inLeft + inRight) + softClip (fb * echoRight);
+            const auto bounceRight = softClip (fb * echoLeft);
+            line[0].push (straightLeft + (bounceLeft - straightLeft) * pp);
+            line[1].push (straightRight + (bounceRight - straightRight) * pp);
 
             left[i] += echoLeft * w;
             right[i] += echoRight * w;
@@ -327,6 +392,10 @@ namespace dsp
             taps[i] = scaled (tapTable[i]);
 
         wet.setTime (0.03f, sampleRate);
+        sizeAmount.setTime (0.05f, sampleRate);
+        preDelaySamples.setTime (0.05f, sampleRate);
+        inputGain.setTime (0.01f, sampleRate);
+        toneKnob.setTime (0.03f, sampleRate);
         reset();
     }
 
@@ -342,39 +411,84 @@ namespace dsp
             d->line.clear();
         dampLeft = dampRight = feedLeft = feedRight = 0.0f;
         wet.reset (0.0f);
+        inputGain.reset (0.0f);
+        firstBlock = true;
+        clearing = -1;
+        tunedTone = -1.0f;
+    }
+
+    void PlateReverb::clearOneLine (int index)
+    {
+        DelayLine* lines[lineCount] = { &preDelay, &input[0].line, &input[1].line, &input[2].line, &input[3].line,
+                                        &modLeft.line, &modRight.line, &allpassLeft.line, &allpassRight.line,
+                                        &delayLeft1.line, &delayLeft2.line, &delayRight1.line, &delayRight2.line, nullptr };
+        if (index >= 0 && index < lineCount && lines[index] != nullptr)
+            lines[index]->clear();
     }
 
     void PlateReverb::process (float* left, float* right, int numSamples, float size, float toneAmount,
                                float preDelayMs, float mix, bool on)
     {
-        if (! on && wet.value < 0.0001f)
+        if (! on && wet.value < 0.0001f && inputGain.value < 0.0001f)
         {
-            // Switched off: empty the tank, so switching back on starts clean
+            // Switched off: empty the lines one per block (never one big clear on the audio
+            // thread), so switching back on starts clean
             if (hasTail)
             {
-                reset();
                 hasTail = false;
+                clearing = 0;
+                dampLeft = dampRight = feedLeft = feedRight = 0.0f;
+                bandwidth.reset();
+            }
+            if (clearing >= 0)
+            {
+                clearOneLine (clearing);
+                if (++clearing >= lineCount)
+                    clearing = -1;
             }
             return;
         }
+        while (clearing >= 0) // switched back on before it was empty: finish now (rare)
+        {
+            clearOneLine (clearing);
+            if (++clearing >= lineCount)
+                clearing = -1;
+        }
         hasTail = true;
 
-        const auto decay = 0.3f + 0.65f * size;
-        const auto decayDiffusion2 = juce::jlimit (0.25f, 0.5f, decay + 0.15f);
-        // The damping is tuned at 48 kHz; converted so the tail is equally bright at any sample rate
-        const auto damping = std::pow (0.7f * std::pow (1.0f - toneAmount, 1.5f) + 0.005f, 48000.0f / sampleRate);
-        bandwidth.setCutoff (4000.0f * std::pow (4.5f, toneAmount), sampleRate);
-        const auto preSamples = std::max (1, (int) (preDelayMs * 0.001f * sampleRate));
+        const auto preTarget = std::max (2.0f, preDelayMs * 0.001f * sampleRate);
+        if (firstBlock)
+        {
+            sizeAmount.reset (size);
+            preDelaySamples.reset (preTarget);
+            toneKnob.reset (toneAmount);
+            tunedTone = -1.0f;
+            firstBlock = false;
+        }
         const auto excursion = 16.0f * sampleRate / 29761.0f;
         const auto lfoStep = 0.9f / sampleRate;
 
         for (int i = 0; i < numSamples; ++i)
         {
             const auto w = wet.process (on ? mix : 0.0f);
-            const auto x = on ? 0.5f * (left[i] + right[i]) : 0.0f;
+            // The input fades in and out, so the tank never gets a sudden step
+            const auto x = inputGain.process (on ? 1.0f : 0.0f) * 0.5f * (left[i] + right[i]);
 
+            // Tone glides too, retuned every 16 samples. The damping is tuned at 48 kHz and
+            // converted, so the tail is equally bright at any sample rate.
+            const auto tone = toneKnob.process (toneAmount);
+            if ((toneClock++ & 15) == 0 && std::abs (tone - tunedTone) > 1.0e-6f)
+            {
+                tunedTone = tone;
+                damping = std::pow (0.7f * std::pow (1.0f - tone, 1.5f) + 0.005f, 48000.0f / sampleRate);
+                bandwidth.setCutoff (4000.0f * std::pow (4.5f, tone), sampleRate);
+            }
+
+            // Size and pre-delay glide, so turning them never clicks
+            const auto decay = 0.3f + 0.65f * sizeAmount.process (size);
+            const auto decayDiffusion2 = juce::jlimit (0.25f, 0.5f, decay + 0.15f);
             preDelay.push (x);
-            auto d = bandwidth.process (preDelay.readInt (preSamples));
+            auto d = bandwidth.process (preDelay.read (preDelaySamples.process (preTarget)));
             d = input[0].process (d, 0.75f);
             d = input[1].process (d, 0.75f);
             d = input[2].process (d, 0.625f);
@@ -433,26 +547,49 @@ namespace dsp
     {
         gain.reset (1.0f);
         depth.reset (0.0f);
-        internalBeat = 0.0;
+        internalBeat = clockEnd = 0.0;
+        wasPlaying = false;
+        duckBlend = 1.0f;
+        lastDuck = 0.0f;
     }
 
     void Pump::process (float* left, float* right, int numSamples, float amount, double cycleBeats, const TempoInfo& tempo, bool on)
     {
         const auto bpm = tempo.bpm > 1.0 ? tempo.bpm : 120.0;
         const auto beatsPerSample = bpm / 60.0 / sampleRate;
+
+        // Follow the song while it plays; when it stops, carry on from where it was
+        if (wasPlaying && ! tempo.isPlaying)
+            internalBeat = clockEnd;
         const auto startBeat = tempo.isPlaying ? tempo.ppqAtBlockStart : internalBeat;
-        internalBeat += numSamples * beatsPerSample;
+        const auto jumped = std::abs (startBeat - clockEnd) > 0.01 || std::abs (cycleBeats - lastCycle) > 1.0e-9;
+        if (jumped)
+        {
+            duckFrom = lastDuck;
+            duckBlend = 0.0f;
+        }
+        wasPlaying = tempo.isPlaying;
+        lastCycle = cycleBeats;
+        clockEnd = startBeat + numSamples * beatsPerSample;
+        internalBeat = tempo.isPlaying ? clockEnd : internalBeat + numSamples * beatsPerSample;
 
         if (! on && depth.value < 0.0001f)
             return;
 
+        const auto blendStep = 1.0f / (0.02f * sampleRate);
         for (int i = 0; i < numSamples; ++i)
         {
             const auto d = depth.process (on ? amount : 0.0f);
             const auto beat = startBeat + i * beatsPerSample;
             const auto phase = (float) std::fmod (beat / cycleBeats, 1.0);
             // A quick dip at the start of each beat, then a smooth swell back up
-            const auto duck = phase < 0.015f ? phase / 0.015f : std::exp (-(phase - 0.015f) * 7.0f);
+            auto duck = phase < 0.015f ? phase / 0.015f : std::exp (-(phase - 0.015f) * 7.0f);
+            if (duckBlend < 1.0f)
+            {
+                duck = duckFrom + (duck - duckFrom) * duckBlend;
+                duckBlend = std::min (1.0f, duckBlend + blendStep);
+            }
+            lastDuck = duck;
             const auto g = gain.process (1.0f - d * duck);
             left[i] *= g;
             right[i] *= g;
@@ -475,6 +612,7 @@ namespace dsp
             const auto peak = std::max (std::abs (left[i]), std::abs (right[i]));
             envelope = peak > envelope ? peak : envelope * releaseCoef + peak * (1.0f - releaseCoef);
             const auto g = envelope > ceiling ? ceiling / envelope : 1.0f;
+            lowestGain = std::min (lowestGain, g);
             left[i] = juce::jlimit (-1.0f, 1.0f, left[i] * g);
             right[i] = juce::jlimit (-1.0f, 1.0f, right[i] * g);
         }
@@ -491,6 +629,8 @@ namespace dsp
         reverb.prepare (sampleRate);
         pump.prepare (sampleRate);
         limiter.prepare (sampleRate);
+        for (auto& d : dcBlock)
+            d.setCutoff (5.0f, sampleRate);
         volume.setTime (0.02f, sampleRate);
         reset();
     }
@@ -504,6 +644,8 @@ namespace dsp
         reverb.reset();
         pump.reset();
         limiter.reset();
+        for (auto& d : dcBlock)
+            d.reset();
         volume.reset (1.0f);
     }
 
@@ -537,8 +679,8 @@ namespace dsp
         for (int i = 0; i < numSamples; ++i)
         {
             const auto g = volume.process (target);
-            left[i] *= g;
-            right[i] *= g;
+            left[i] = dcBlock[0].process (left[i]) * g;
+            right[i] = dcBlock[1].process (right[i]) * g;
         }
 
         limiter.process (left, right, numSamples);

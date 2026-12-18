@@ -40,9 +40,10 @@ will come back with changes. He'd rather have fewer features done well; ideas go
 ## How Dinyth works (technical map)
 
 Signal flow: MIDI -> `dsp/Arpeggiator` (rewrites MIDI when on) -> `dsp/SynthEngine`
-(8 voices at 2x sample rate, global HPF and Drive at 2x, then JUCE's IIR half-band downsampler,
-then x0.33 headroom) -> `dsp/FxChain` (Phaser, Juno Chorus, Tape, Delay, Plate Reverb, Pump,
-Volume, Limiter at -0.3 dB).
+(8 voices oversampled to about 176-192 kHz: 4x at 44.1/48k, 2x at 88.2/96k (`osOrder`, set in
+prepare); global HPF and Drive at the same rate, then JUCE's IIR half-band downsamplers, then
+x0.33 headroom) -> `dsp/FxChain` (Phaser, Juno Chorus, Tape, Delay, Plate
+Reverb, Pump, 5 Hz DC blocker, Volume, Limiter at -0.3 dB).
 
 - `source/Params.h/.cpp`: every parameter (IDs, ranges, choice lists, the help-bar text and
   the short labels). Shared knob-to-value mappings live in `Params.h` (hpfHz, glideSeconds,
@@ -55,8 +56,8 @@ Volume, Limiter at -0.3 dB).
 - `source/dsp/SynthEngine.cpp`: voices, note handling (Poly steals the quietest released note,
   then the oldest; Mono retriggers; Legato slides), glide, sustain pedal, bend, mod wheel, the
   global LFO (free or synced; locks to the song position when Waveform plays), Vintage drift,
-  the Stack (1-4 copies, detune up to 40 cents, spread). Knob smoothing steps once per
-  32-sample chunk. Macros are added on top of the knobs here and in FxChain (Tone: cutoff
+  the Stack (1-4 copies, detune up to 40 cents, spread). Knob smoothers are per-sample exact
+  and reach the voices as `Ramp`s across each 64-sample chunk (`SynthEngine::smoothed`). Macros are added on top of the knobs here and in FxChain (Tone: cutoff
   +-3 oct; Motion: LFO filter/PWM/vibrato; Space: delay+reverb even when off; Character:
   tape + drive + vintage).
 - `source/dsp/Effects.cpp`: chorus (Juno-style BBD numbers from KR-106's docs: 3.5 ms centre,
@@ -72,6 +73,10 @@ Volume, Limiter at -0.3 dB).
   not silent / no DC; every parameter at min and max; random sounds; arp; voices; state
   save/reopen; user preset round trip; every page draws. `DINYTH_RENDER_DIR` writes WAVs,
   `DINYTH_SCREENSHOT_DIR` writes page PNGs.
+- `HostTests.cpp` ([host]): counts heap allocations inside processBlock (global operator new;
+  must be 0), blocks bigger than prepared, mono, 0-sample blocks, MIDI past the block end,
+  re-prepare mid-note, playing without ppq; arp switched on while holding, 100% gate ties,
+  LFO delay with the arp.
 - `TempoTests.cpp` ([tempo]): arp, synced LFO, delay and pump at 12 tempos, 4 sample rates and
   8 buffer sizes, plus loops, jumps, tempo changes and stop/start. `QualityTests.cpp`
   ([quality]): tuning, a click score for ~50 note events and knob/switch moves, stuck notes,
@@ -89,7 +94,19 @@ Volume, Limiter at -0.3 dB).
   48 kHz and converted). Noise has its own random stream and is scaled by sqrt(rate) so it
   sounds the same at 44.1, 48 and 96 kHz.
 - The arp re-lines its grid up when the song loops, jumps, starts or stops, and an all-notes-off
-  (what a DAW sends on stop) stops it, held chord included.
+  (what a DAW sends on stop) stops it, held chord included. A note up to min(1/4 step, 30 ms)
+  after a grid line starts at once; no two arp notes within 30 ms (a note just played stands in
+  for the first step after a clock switch).
+- Presets and Random set each parameter once, straight to its final value (`applyAll`): never
+  reset to defaults first (the audio thread would hear Init for a block).
+- The audio thread never allocates (HostTests checks it). The LFO, pump and delay crossfade
+  instead of jumping; All Sound Off is a 5 ms fade, not a cut.
+- Long times need double precision at 192 kHz: the LFO phase and the envelopes are doubles.
+  Bar-long LFO cycles follow the host's time signature and bar count.
+- Known gaps: the tape adds about 6 ms of delay while on (not reported as latency); switching
+  the delay back on within one delay time can bring back the old echo; Arp Sparkle sits 2.4 dB under the loudness target (its volume is at
+  the +12 dB maximum); Chord Stab and Laser Zap 1.5-2.6 dB under (raising them would clip their
+  peaks).
 
 ## Loudness
 

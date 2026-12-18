@@ -40,7 +40,8 @@ namespace dsp
         float state[2][stages] {};
         float lastOut[2] {};
         float phase = 0.0f;
-        Smoother wet;
+        Smoother wet, octaves, feedbackAmount; // depth and feedback glide, so moving them never clicks
+        bool firstBlock = true;
     };
 
     // Tape: a short delay whose length wanders slowly (wow) and quickly (flutter), so the
@@ -79,9 +80,14 @@ namespace dsp
         DelayLine line[2];
         OnePoleLowpass damp[2];
         OnePoleHighpass lowCut[2];
-        Smoother time, wet;
+        Smoother time, wet, inputGain, feedbackAmount, toneKnob, pingPongAmount;
         bool firstBlock = true;
-        bool hasEchoes = false;
+        int samplesSinceOff = 0;  // once the lines have been fed silence for their whole length, they're empty
+        int toneClock = 0;
+        float tunedTone = -1.0f;
+        // A big jump in delay time (a new note value) crossfades from the old echoes to the new
+        // ones instead of sliding the pitch; small changes (tempo drifting) just glide
+        float headTarget = 0.0f, fadeFromTime = 0.0f, crossfade = 1.0f;
     };
 
     // A lush plate reverb, after Jon Dattorro's classic 1997 design ("Effect Design, Part 1")
@@ -135,8 +141,14 @@ namespace dsp
         float feedLeft = 0.0f, feedRight = 0.0f;
         float lfoPhase = 0.0f;
         int taps[14] {};
-        Smoother wet;
+        Smoother wet, sizeAmount, preDelaySamples, inputGain, toneKnob;
+        bool firstBlock = true;
         bool hasTail = false;
+        int clearing = -1;   // switched off: emptying the lines one per block (-1 = all empty)
+        int toneClock = 0;
+        float tunedTone = -1.0f, damping = 0.5f;
+        void clearOneLine (int index);
+        static constexpr int lineCount = 14;
     };
 
     // Ducks the volume on every beat, like a synth sidechained to a kick drum
@@ -149,7 +161,11 @@ namespace dsp
 
     private:
         float sampleRate = 48000.0f;
-        double internalBeat = 0.0;
+        double internalBeat = 0.0, clockEnd = 0.0, lastCycle = 0.0;
+        bool wasPlaying = false;
+        // When the beat jumps (the song starts, loops or jumps, or the rate changes) the dip
+        // crossfades to its new place instead of snapping
+        float lastDuck = 0.0f, duckFrom = 0.0f, duckBlend = 1.0f;
         Smoother gain, depth;
     };
 
@@ -160,6 +176,7 @@ namespace dsp
         void prepare (float sampleRate);
         void reset();
         void process (float* left, float* right, int numSamples);
+        float lowestGain = 1.0f; // how hard it has had to work (read and reset by the processor)
 
     private:
         float envelope = 0.0f, releaseCoef = 0.999f;
@@ -174,6 +191,14 @@ namespace dsp
         void reset();
         void process (float* left, float* right, int numSamples, const EngineParams& params, const TempoInfo& tempo);
 
+        // The most the limiter turned the sound down since the last call, in dB (0 = never)
+        float takeLimiterReductionDb()
+        {
+            const auto db = -20.0f * std::log10 (std::max (limiter.lowestGain, 1.0e-6f));
+            limiter.lowestGain = 1.0f;
+            return db;
+        }
+
     private:
         float sampleRate = 48000.0f;
         JunoChorus chorus;
@@ -183,6 +208,7 @@ namespace dsp
         PlateReverb reverb;
         Pump pump;
         Limiter limiter;
+        OnePoleHighpass dcBlock[2]; // the drive and the tape can push the wave off-centre
         Smoother volume;
     };
 }

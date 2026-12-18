@@ -356,6 +356,350 @@ TEST_CASE ("No clicks when a knob or switch moves while a note plays", "[quality
     }
 }
 
+namespace
+{
+    // What has to be switched on for a setting to be heard at all
+    std::vector<std::pair<const char*, float>> contextFor (const juce::String& id)
+    {
+        using namespace Params::ID;
+        std::vector<std::pair<const char*, float>> c;
+        auto add = [&] (const char* other, float v) {
+            if (id != other)
+                c.push_back ({ other, v });
+        };
+        if (id.startsWith ("phaser")) add (phaserOn, 1.0f);
+        if (id.startsWith ("tape")) add (tapeOn, 1.0f);
+        if (id.startsWith ("delay")) add (delayOn, 1.0f);
+        if (id.startsWith ("reverb")) add (reverbOn, 1.0f);
+        if (id.startsWith ("pump")) add (pumpOn, 1.0f);
+        if (id.startsWith ("drive")) add (driveOn, 1.0f);
+        if (id.startsWith ("arp")) add (arpOn, 1.0f);
+        if (id.startsWith ("lfo") || id == pwmDepth)
+        {
+            add (lfoFilter, 0.3f);
+            add (lfoAmp, 0.3f);
+            add (lfoPitch, 0.1f);
+            add (lfoShape, 1.0f);
+        }
+        if (id == lfoDivision) add (lfoSync, 1.0f);
+        if (id == fAttack || id == fDecay || id == fSustain || id == fRelease) add (filterEnv, 0.5f);
+        if (id == fAttack) add (fSustain, 1.0f); // so the filter ends where its attack peaks
+        if (id.startsWith ("uni")) add (uniVoices, 3.0f);
+        if (id == pulseWidth || id == pwmDepth)
+        {
+            add (pulseLevel, 1.0f);
+            add (sawLevel, 0.0f);
+        }
+        return c;
+    }
+
+    // Like clickScore, but works out for itself when one side is silent (below -80 dB). If
+    // everything is that quiet there's nothing to hear, so the score is 0.
+    double clickScoreAuto (const Take& t, double when)
+    {
+        const auto quietBefore = rmsDb (t, when - 0.25, when - 0.02) < -80.0;
+        const auto quietAround = rmsDb (t, when - 0.02, when + 0.25) < -80.0;
+        const auto quietAfter = rmsDb (t, when + 0.25, when + 0.45) < -80.0;
+        if (quietAround)
+            return 0.0;
+        return clickScore (t, when, quietBefore, quietAfter);
+    }
+
+    // For changes where the new sound fades away (a pluck preset): a click is instant, so look
+    // at the first 30 ms against the stretches either side of it
+    double clickScoreQuick (const Take& t, double when)
+    {
+        if (rmsDb (t, when - 0.005, when + 0.03) < -80.0)
+            return 0.0;
+        const auto before = rmsDb (t, when - 0.25, when - 0.005) < -80.0 ? 0.0 : steepest (t, when - 0.25, when - 0.005);
+        const auto after = rmsDb (t, when + 0.03, when + 0.25) < -80.0 ? 0.0 : steepest (t, when + 0.03, when + 0.25);
+        return steepest (t, when - 0.005, when + 0.03) / std::max ({ before, after, 1.0e-9 });
+    }
+
+    // A much fussier click finder: the third difference picks out the top of the spectrum,
+    // where a smooth tone has almost nothing and even a tiny step shows up
+    double crackle (const Take& t, double from, double to)
+    {
+        double most = 0.0;
+        for (int i = std::max (3, t.at (from)); i < t.at (to); ++i)
+            for (auto* ch : { &t.l, &t.r })
+            {
+                const auto& x = *ch;
+                const auto d3 = (double) x[(size_t) i] - 3.0 * x[(size_t) i - 1] + 3.0 * x[(size_t) i - 2] - x[(size_t) i - 3];
+                most = std::max (most, std::abs (d3));
+            }
+        return most;
+    }
+
+    double crackleScore (const Take& t, double when)
+    {
+        const auto before = crackle (t, when - 0.25, when - 0.02);
+        const auto after = crackle (t, when + 0.25, when + 0.45);
+        return crackle (t, when - 0.02, when + 0.25) / std::max ({ before, after, 1.0e-9 });
+    }
+}
+
+TEST_CASE ("Every setting can move while a note plays, at every sample rate", "[quality][knobs]")
+{
+    struct Setup
+    {
+        double rate;
+        int block;
+    };
+    const Setup setups[] = { { 44100.0, 512 }, { 48000.0, 512 }, { 96000.0, 512 }, { 48000.0, 64 } };
+
+    struct Move
+    {
+        juce::String id;
+        float from, to; // 0 to 1
+    };
+    std::vector<Move> moves;
+    {
+        PluginProcessor plugin;
+        for (auto* p : plugin.getParameters())
+        {
+            auto* ranged = dynamic_cast<juce::RangedAudioParameter*> (p);
+            if (ranged == nullptr)
+                continue;
+            const auto id = ranged->getParameterID();
+            if (auto* choice = dynamic_cast<juce::AudioParameterChoice*> (ranged))
+            {
+                // Every switch to the next choice, and from the last back to the first
+                const auto n = choice->choices.size();
+                for (int i = 0; i < n; ++i)
+                    moves.push_back ({ id, ranged->convertTo0to1 ((float) i), ranged->convertTo0to1 ((float) ((i + 1) % n)) });
+            }
+            else if (dynamic_cast<juce::AudioParameterBool*> (ranged) != nullptr)
+            {
+                moves.push_back ({ id, 0.0f, 1.0f });
+                moves.push_back ({ id, 1.0f, 0.0f });
+            }
+            else
+            {
+                moves.push_back ({ id, 0.2f, 0.8f });
+                moves.push_back ({ id, 0.8f, 0.2f });
+            }
+        }
+    }
+
+    struct Result
+    {
+        double score;
+        juce::String what;
+    };
+    std::vector<Result> results, fussy;
+    for (auto& setup : setups)
+        for (auto& move : moves)
+        {
+            PluginProcessor plugin;
+            cleanTone (plugin);
+            set (plugin, contextFor (move.id));
+            auto* param = plugin.apvts.getParameter (move.id);
+            param->setValueNotifyingHost (move.from);
+            bool done = false;
+            auto take = renderAt (plugin, setup.rate, setup.block, 2.6, { { 0.0, 2.6, 45 } }, {}, [&] (double t) {
+                if (! done && t >= 1.0)
+                {
+                    param->setValueNotifyingHost (move.to);
+                    done = true;
+                }
+            });
+            const auto when = std::ceil (1.0 * setup.rate / setup.block) * setup.block / setup.rate;
+            const auto score = clickScoreAuto (take, when);
+            fussy.push_back ({ crackleScore (take, when), move.id + " (" + juce::String (setup.rate / 1000.0, 1) + " kHz, " + juce::String (setup.block) + ")" });
+            results.push_back ({ score, move.id + " " + param->getText (move.from, 20) + " -> " + param->getText (move.to, 20)
+                                            + " (" + juce::String (setup.rate / 1000.0, 1) + " kHz, " + juce::String (setup.block) + ")" });
+        }
+
+    std::sort (results.begin(), results.end(), [] (const Result& a, const Result& b) { return a.score > b.score; });
+    int failures = 0;
+    for (auto& r : results)
+        if (r.score >= 2.0)
+        {
+            std::printf ("[quality] knob move %-62s click score %.2f\n", r.what.toRawUTF8(), r.score);
+            failures += r.score >= 2.0 ? 1 : 0;
+        }
+    std::printf ("[quality] knob moves: %d moves, worst click score %.2f (%s)\n", (int) results.size(), results.front().score,
+                 results.front().what.toRawUTF8());
+    CHECK (failures == 0);
+
+    std::sort (fussy.begin(), fussy.end(), [] (const Result& a, const Result& b) { return a.score > b.score; });
+    for (size_t k = 0; k < fussy.size() && fussy[k].score >= 3.0; ++k)
+        std::printf ("[quality] fussy click finder: %-40s %.2f\n", fussy[k].what.toRawUTF8(), fussy[k].score);
+}
+
+TEST_CASE ("Changing preset while a chord plays doesn't click", "[quality][presets]")
+{
+    std::vector<std::pair<double, juce::String>> worst;
+    for (int i = 0; i < (int) factoryPresets().size(); ++i)
+    {
+        PluginProcessor plugin;
+        bool done = false;
+        auto take = renderAt (plugin, 48000.0, 512, 2.6, { { 0.0, 2.6, 48 }, { 0.0, 2.6, 55 }, { 0.0, 2.6, 60 } }, {}, [&] (double t) {
+            if (! done && t >= 1.0)
+            {
+                plugin.presets.loadFactory (i);
+                done = true;
+            }
+        });
+        const auto when = std::ceil (48000.0 / 512.0) * 512.0 / 48000.0;
+        worst.push_back ({ clickScoreQuick (take, when), factoryPresets()[(size_t) i].name });
+    }
+    std::sort (worst.begin(), worst.end(), [] (auto& a, auto& b) { return a.first > b.first; });
+    for (auto& w : worst)
+        if (w.first >= 2.0)
+            std::printf ("[quality] preset change to %-24s click score %.2f\n", w.second.toRawUTF8(), w.first);
+    std::printf ("[quality] preset changes: worst click score %.2f (%s)\n", worst.front().first, worst.front().second.toRawUTF8());
+    CHECK (worst.front().first < 2.0);
+}
+
+TEST_CASE ("No clicks from the LFO, panic messages or quick switches", "[quality]")
+{
+    struct Case
+    {
+        const char* name;
+        std::vector<std::pair<const char*, float>> settings;
+        std::vector<render::Note> notes;
+        Messages extra;
+        int block = 512;
+        std::function<void (PluginProcessor&, double)> during = {};
+    };
+    using namespace Params::ID;
+    // Note A rings out (long release) while note B starts slowly at 1 s: A's tail must not click
+    // when the new phrase restarts the LFO
+    const std::vector<render::Note> tailThenNew { { 0.0, 0.7, 45 }, { 1.0, 1.6, 52 } };
+    const std::vector<Case> cases {
+        { "LFO delay restarts while a note rings", { { lfoDelay, 0.6f }, { lfoAmp, 0.6f }, { lfoFilter, 0.3f }, { lfoShape, 1.0f },
+                                                    { lfoRate, 6.0f }, { aRelease, 3.0f }, { aAttack, 0.8f } }, tailThenNew, {} },
+        { "LFO retrig while a note rings", { { lfoRetrig, 1.0f }, { lfoAmp, 0.6f }, { lfoFilter, 0.3f }, { lfoShape, 4.0f },
+                                            { lfoRate, 3.0f }, { aRelease, 3.0f }, { aAttack, 0.8f } }, tailThenNew, {} },
+        { "All Sound Off fades (no hard cut)", {}, { { 0.0, 3.0, 45 } }, { { 1.0, juce::MidiMessage::allSoundOff (1) } } },
+        { "Filter type switched twice in 3 ms", {}, { { 0.0, 3.0, 45 } }, {}, 64,
+          [] (PluginProcessor& p, double t) {
+              if (t >= 1.0 && t < 1.0014)
+                  render::setParam (p, filterMode, 1.0f);
+              if (t >= 1.003 && t < 1.0044)
+                  render::setParam (p, filterMode, 0.0f);
+          } },
+    };
+    for (auto& c : cases)
+    {
+        PluginProcessor plugin;
+        cleanTone (plugin);
+        set (plugin, c.settings);
+        auto take = renderAt (plugin, 48000.0, c.block, 3.0, c.notes, c.extra, [&] (double t) {
+            if (c.during)
+                c.during (plugin, t);
+        });
+        const auto score = clickScoreAuto (take, 1.0);
+        std::printf ("[quality] click score %-38s %.2f\n", c.name, score);
+        INFO (c.name);
+        CHECK (score < 2.0);
+    }
+}
+
+TEST_CASE ("No zipper noise when knobs sweep continuously", "[quality][knobs]")
+{
+    // Each knob swept smoothly across most of its range over a second, updated every block as a
+    // host's automation would be. A stepped (zippered) knob leaves a fizz of tiny clicks; a smooth
+    // one is no fizzier than the sound at either end of the sweep.
+    using namespace Params::ID;
+    struct Sweep
+    {
+        const char* id;
+        std::vector<std::pair<const char*, float>> context;
+    };
+    const std::vector<Sweep> sweeps {
+        { cutoff, {} }, { resonance, {} }, { masterVolume, {} }, { pulseWidth, { { pulseLevel, 1.0f }, { sawLevel, 0.0f } } },
+        { sawLevel, {} }, { subLevel, {} }, { filterDrive, {} }, { hpfCutoff, {} }, { macroTone, {} }, { lfoAmp, { { lfoShape, 1.0f } } },
+        { driveAmount, { { driveOn, 1.0f } } }, { driveTone, { { driveOn, 1.0f } } }, { phaserDepth, { { phaserOn, 1.0f } } },
+        { phaserFeedback, { { phaserOn, 1.0f } } }, { reverbTone, { { reverbOn, 1.0f } } }, { reverbSize, { { reverbOn, 1.0f } } },
+        { delayTone, { { delayOn, 1.0f } } }, { delayFeedback, { { delayOn, 1.0f } } }, { tapeAge, { { tapeOn, 1.0f } } },
+        { ampVel, {} }, { keyTrack, {} }, { vintage, {} }, { macroCharacter, {} },
+    };
+    std::vector<std::pair<double, juce::String>> results;
+    for (auto& sweep : sweeps)
+        for (auto block : { 64, 512 })
+        {
+            PluginProcessor plugin;
+            cleanTone (plugin, 600.0f);
+            set (plugin, sweep.context);
+            auto* param = plugin.apvts.getParameter (sweep.id);
+            param->setValueNotifyingHost (0.15f);
+            auto take = renderAt (plugin, 48000.0, block, 3.0, { { 0.0, 3.0, 45 } }, {}, [&] (double t) {
+                if (t >= 1.0 && t <= 2.0)
+                    param->setValueNotifyingHost (0.15f + 0.7f * (float) (t - 1.0));
+            });
+            const auto during = crackle (take, 1.05, 1.95);
+            const auto ends = std::max (crackle (take, 0.6, 0.95), crackle (take, 2.25, 2.9));
+            results.push_back ({ during / std::max (ends, 1.0e-9), juce::String (sweep.id) + " (block " + juce::String (block) + ")" });
+        }
+    std::sort (results.begin(), results.end(), [] (auto& a, auto& b) { return a.first > b.first; });
+    for (size_t k = 0; k < results.size() && k < 6; ++k)
+        std::printf ("[quality] sweep fizz %-32s %.2f\n", results[k].second.toRawUTF8(), results[k].first);
+    CHECK (results.front().first < 2.0);
+}
+
+TEST_CASE ("The delay changing time twice in a row doesn't click", "[quality]")
+{
+    PluginProcessor plugin;
+    cleanTone (plugin);
+    set (plugin, { { Params::ID::delayOn, 1.0f }, { Params::ID::delayMix, 0.6f }, { Params::ID::delayFeedback, 0.5f } });
+    auto take = renderAt (plugin, 48000.0, 64, 3.0, { { 0.0, 3.0, 45 } }, {}, [&] (double t) {
+        if (t >= 1.0 && t < 1.0014)
+            render::setParam (plugin, Params::ID::delayTime, 6.0f);
+        if (t >= 1.02 && t < 1.0214)
+            render::setParam (plugin, Params::ID::delayTime, 1.0f);
+    });
+    const auto score = clickScoreAuto (take, 1.0);
+    std::printf ("[quality] click score delay time changed twice in 20 ms   %.2f\n", score);
+    CHECK (score < 2.0);
+}
+
+TEST_CASE ("Changing from one preset to the next while playing doesn't click", "[quality][presets]")
+{
+    std::vector<std::pair<double, juce::String>> scores;
+    const auto n = (int) factoryPresets().size();
+    for (int i = 0; i < n; ++i)
+    {
+        PluginProcessor plugin;
+        plugin.presets.loadFactory (i);
+        bool done = false;
+        auto take = renderAt (plugin, 48000.0, 512, 2.6, { { 0.0, 2.6, 48 }, { 0.0, 2.6, 55 }, { 0.0, 2.6, 60 } }, {}, [&] (double t) {
+            if (! done && t >= 1.0)
+            {
+                plugin.presets.loadFactory ((i + 1) % n);
+                done = true;
+            }
+        });
+        const auto when = std::ceil (48000.0 / 512.0) * 512.0 / 48000.0;
+        scores.push_back ({ clickScoreQuick (take, when), factoryPresets()[(size_t) i].name + " -> " + factoryPresets()[(size_t) ((i + 1) % n)].name });
+        if (juce::SystemStats::getEnvironmentVariable ("DINYTH_CLICK_DEBUG", {}) == factoryPresets()[(size_t) i].name)
+        {
+            std::printf ("    before %.6f around %.6f after %.6f\n", steepest (take, when - 0.25, when - 0.02),
+                         steepest (take, when - 0.02, when + 0.25), steepest (take, when + 0.25, when + 0.45));
+            int at = 0;
+            double most = 0.0;
+            for (int k = take.at (when - 0.02); k < take.at (when + 0.25); ++k)
+                if (std::abs (take.l[(size_t) k] - take.l[(size_t) k - 1]) > most)
+                {
+                    most = std::abs (take.l[(size_t) k] - take.l[(size_t) k - 1]);
+                    at = k;
+                }
+            std::printf ("    steepest %d samples after the change; rms before %.1f dB, after %.1f dB\n", at - take.at (when),
+                         rmsDb (take, when - 0.25, when - 0.02), rmsDb (take, when + 0.25, when + 0.45));
+            for (int k = at - 4; k <= at + 4; ++k)
+                std::printf ("      %+.6f\n", take.l[(size_t) k]);
+        }
+    }
+    std::sort (scores.begin(), scores.end(), [] (auto& a, auto& b) { return a.first > b.first; });
+    for (auto& s : scores)
+        if (s.first >= 2.0)
+            std::printf ("[quality] preset change %-44s click score %.2f\n", s.second.toRawUTF8(), s.first);
+    std::printf ("[quality] preset to preset: worst click score %.2f (%s)\n", scores.front().first, scores.front().second.toRawUTF8());
+    CHECK (scores.front().first < 2.0);
+}
+
 TEST_CASE ("No stuck notes", "[quality]")
 {
     struct Case
@@ -482,7 +826,7 @@ TEST_CASE ("Sounds the same at every buffer size", "[quality][presets]")
         }
     }
     std::printf ("[quality] buffer sizes: the biggest difference from 512 is %.1f dB below the sound (%s)\n", worst, where.toRawUTF8());
-    CHECK (worst < -50.0); // 0.3%: far below anything you could hear
+    CHECK (worst < -60.0);
 }
 
 TEST_CASE ("High notes stay clean at 44.1 kHz too", "[quality]")
@@ -493,6 +837,8 @@ TEST_CASE ("High notes stay clean at 44.1 kHz too", "[quality]")
             PluginProcessor plugin;
             set (plugin, { { Params::ID::cutoff, 20000.0f }, { Params::ID::vintage, 0.0f }, { Params::ID::filterEnv, 0.0f },
                            { Params::ID::resonance, 0.0f }, { Params::ID::subLevel, 0.0f }, { Params::ID::chorusMode, 0.0f } });
+            if (juce::SystemStats::getEnvironmentVariable ("DINYTH_NODRIVE", {}).isNotEmpty())
+                set (plugin, { { Params::ID::filterDrive, 0.0f } });
             if (pulse)
                 set (plugin, { { Params::ID::sawLevel, 0.0f }, { Params::ID::pulseLevel, 1.0f }, { Params::ID::pulseWidth, 0.6f } });
             auto take = renderAt (plugin, rate, 512, 2.0, { { 0.0, 2.0, 96 } });
@@ -540,7 +886,7 @@ TEST_CASE ("Light on the CPU, and no slow-down as sounds fade to silence", "[qua
             chord.push_back ({ 0.0, 5.0, 48 + i * 3 });
         const auto seconds = timeIt ([&] { renderAt (plugin, rate, 512, 5.0, chord); });
         std::printf ("[quality] CPU, heaviest patch at %.1f kHz: %.1f%% of one core here\n", rate / 1000.0, seconds / 5.0 * 100.0);
-        CHECK (seconds < 5.0);
+        CHECK (seconds < 1.25); // 25% of one core on this slow machine, for the heaviest patch there is
     }
 
     // A long reverb and delay tail fading away: tiny numbers mustn't slow it down
@@ -573,6 +919,6 @@ TEST_CASE ("Light on the CPU, and no slow-down as sounds fade to silence", "[qua
         PluginProcessor plugin;
         const auto seconds = timeIt ([&] { renderAt (plugin, 48000.0, 512, 10.0, {}); });
         std::printf ("[quality] CPU with no notes playing: %.2f%% of one core\n", seconds / 10.0 * 100.0);
-        CHECK (seconds < 0.5);
+        CHECK (seconds < 0.2); // 2%
     }
 }

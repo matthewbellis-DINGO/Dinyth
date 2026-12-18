@@ -63,7 +63,12 @@ void PluginProcessor::prepareToPlay (double sampleRate, int samplesPerBlock)
     engine.prepare (sampleRate, samplesPerBlock);
     arp.prepare (sampleRate);
     fx.prepare (sampleRate, samplesPerBlock);
-    work.setSize (2, std::max (samplesPerBlock, 512));
+    // Room for blocks bigger than promised (some hosts do that), so the audio thread never allocates
+    work.setSize (2, std::max (samplesPerBlock, 8192));
+    pendingMidi.ensureSize (32768);
+    pendingMidi.clear();
+    incoming.ensureSize (32768);
+    incoming.clear();
     keyboardState.reset();
 }
 
@@ -127,7 +132,8 @@ void PluginProcessor::readParams (EngineParams& p) const
 
     p.voiceMode = r.getInt (voiceMode);
     p.glide = r.get (glide);
-    p.bendRange = Params::bendRangeChoices[r.getInt (bendRange)].getFloatValue();
+    static constexpr float bendRanges[] = { 1.0f, 2.0f, 3.0f, 5.0f, 7.0f, 12.0f }; // matches bendRangeChoices
+    p.bendRange = bendRanges[juce::jlimit (0, 5, r.getInt (bendRange))];
     p.modWheelVib = r.get (modWheelVib);
 
     p.arpOn = r.getBool (arpOn);
@@ -178,8 +184,26 @@ void PluginProcessor::processBlock (juce::AudioBuffer<float>& buffer, juce::Midi
     juce::ScopedNoDenormals noDenormals;
     const auto numSamples = buffer.getNumSamples();
 
-    // The on-screen keyboard's notes join the incoming MIDI
-    keyboardState.processNextMidiBuffer (midi, 0, numSamples, true);
+    // A block with no samples can still carry notes: keep them for the next block
+    if (numSamples == 0)
+    {
+        for (const auto metadata : midi)
+            pendingMidi.addEvent (metadata.getMessage(), 0);
+        midi.clear();
+        return;
+    }
+
+    // Gather this block's MIDI into our own buffer (made roomy in prepareToPlay), so nothing is
+    // ever swapped with or added to the host's buffer here
+    incoming.clear();
+    for (const auto metadata : pendingMidi)
+        incoming.addEvent (metadata.getMessage(), 0);
+    pendingMidi.clear();
+    for (const auto metadata : midi)
+        incoming.addEvent (metadata.getMessage(), metadata.samplePosition);
+
+    // The on-screen keyboard's notes join in
+    keyboardState.processNextMidiBuffer (incoming, 0, numSamples, true);
 
     readParams (params);
 
@@ -190,9 +214,23 @@ void PluginProcessor::processBlock (juce::AudioBuffer<float>& buffer, juce::Midi
         {
             if (auto bpm = position->getBpm())
                 tempo.bpm = *bpm;
+            // Playing but no song position: there's nothing to lock to, so use our own clock
             if (auto ppq = position->getPpqPosition())
+            {
                 tempo.ppqAtBlockStart = *ppq;
-            tempo.isPlaying = position->getIsPlaying();
+                tempo.isPlaying = position->getIsPlaying();
+                // The bar: its length from the time signature, and where the current one began
+                if (auto sig = position->getTimeSignature(); sig && sig->numerator > 0 && sig->denominator > 0)
+                    tempo.beatsPerBar = sig->numerator * 4.0 / sig->denominator;
+                if (auto barStart = position->getPpqPositionOfLastBarStart())
+                    tempo.barStartPpq = *barStart;
+                else
+                    tempo.barStartPpq = std::floor (tempo.ppqAtBlockStart / tempo.beatsPerBar) * tempo.beatsPerBar;
+                if (auto bars = position->getBarCount())
+                    tempo.barCount = *bars;
+                else
+                    tempo.barCount = (long long) std::floor (tempo.barStartPpq / tempo.beatsPerBar + 0.5);
+            }
         }
     if (! tempo.isPlaying)
         tempo.ppqAtBlockStart = internalPpq;
@@ -201,10 +239,11 @@ void PluginProcessor::processBlock (juce::AudioBuffer<float>& buffer, juce::Midi
     if (work.getNumSamples() < numSamples)
         work.setSize (2, numSamples, false, false, true);
 
-    arp.process (midi, numSamples, params, tempo);
+    params.arpWasRunning = arp.isRunning();
+    const auto& notes = arp.process (incoming, numSamples, params, tempo);
 
     juce::AudioBuffer<float> stereo (work.getArrayOfWritePointers(), 2, numSamples);
-    engine.process (stereo, midi, params, tempo);
+    engine.process (stereo, notes, params, tempo);
     fx.process (stereo.getWritePointer (0), stereo.getWritePointer (1), numSamples, params, tempo);
 
     if (buffer.getNumChannels() >= 2)
@@ -226,11 +265,13 @@ void PluginProcessor::processBlock (juce::AudioBuffer<float>& buffer, juce::Midi
     const auto* r = stereo.getReadPointer (1);
     for (int i = 0; i < numSamples; ++i)
     {
-        scopeBuffer[(size_t) write] = 0.5f * (l[i] + r[i]);
+        scopeBuffer[(size_t) write].store (0.5f * (l[i] + r[i]), std::memory_order_relaxed);
         write = (write + 1) % scopeSize;
     }
     scopeWrite.store (write);
     activeVoices.store (engine.activeVoiceCount());
+    lfoFade.store (engine.lfoFade());
+    limiterReductionDb.store (std::max (limiterReductionDb.load(), fx.takeLimiterReductionDb()));
 
     midi.clear();
 }
@@ -240,7 +281,7 @@ void PluginProcessor::copyScope (std::vector<float>& destination)
     destination.resize ((size_t) scopeSize);
     const auto start = scopeWrite.load();
     for (int i = 0; i < scopeSize; ++i)
-        destination[(size_t) i] = scopeBuffer[(size_t) ((start + i) % scopeSize)];
+        destination[(size_t) i] = scopeBuffer[(size_t) ((start + i) % scopeSize)].load (std::memory_order_relaxed);
 }
 
 //==============================================================================

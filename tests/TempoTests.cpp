@@ -71,11 +71,11 @@ namespace
                 tempo.bpm = songState.bpm;
                 tempo.ppqAtBlockStart = songState.ppq;
                 tempo.isPlaying = songState.playing;
-                arp.process (midi, length, params, tempo);
+                const auto& out = arp.process (midi, length, params, tempo);
 
                 const auto beatsPerSample = songState.bpm / 60.0 / sampleRate;
                 int onsHere = 0;
-                for (const auto m : midi)
+                for (const auto m : out)
                     if (m.getMessage().isNoteOn())
                     {
                         ons.push_back ({ start + m.samplePosition, songState.ppq + m.samplePosition * beatsPerSample,
@@ -137,10 +137,22 @@ TEST_CASE ("Arp locks to the song grid at every tempo, sample rate and buffer si
                                        + ", rate " + Params::arpRateChoices[arpRate];
                     INFO (where);
                     REQUIRE (host.ons.size() > 4);
-                    for (size_t i = 0; i < host.ons.size(); ++i)
+
+                    // The first note: on the next grid line, or straight away if the chord came
+                    // only a little (30 ms or a quarter of a step) after one
+                    const auto pressSample = (long long) (0.0123 * rate);
+                    const auto pressBeat = 13.37 + 0.0123 * bpm / 60.0;
+                    const auto sinceGrid = pressBeat - std::floor (pressBeat / stepBeats + 1.0e-9) * stepBeats;
+                    const auto late = std::min (0.25 * stepBeats, 0.03 * bpm / 60.0);
+                    if (sinceGrid <= late)
+                        CHECK (std::abs (host.ons[0].sample - pressSample) <= 1);
+                    else
+                        CHECK (host.gridError (host.ons[0], stepBeats) <= 1.0);
+
+                    for (size_t i = 1; i < host.ons.size(); ++i)
                     {
                         timing.update (host.gridError (host.ons[i], stepBeats), where);
-                        if (i > 0)
+                        if (i > 1)
                         {
                             const auto gapBeats = host.ons[i].beat - host.ons[i - 1].beat;
                             spacing.update (std::abs (gapBeats - stepBeats) * 60.0 / bpm * rate, where);
@@ -166,11 +178,19 @@ TEST_CASE ("Arp swing stays on its own grid", "[tempo]")
     Worst timing;
     for (auto bpm : tempos)
         for (auto swing : { 0.25f, 0.5f, 1.0f })
+            for (auto startBeat : { 0.0, 0.1 }) // 0.1 beats: the first step the arp plays is an odd (swung) one
         {
             ArpHost host (48000.0);
             host.params.arpSwing = swing;
             host.songState.bpm = bpm;
+            host.songState.ppq = startBeat;
             host.run (8.0 * 60.0 / bpm, 512, 0.0);
+            if (startBeat > 0.0)
+            {
+                // The first note must already carry the swing
+                const auto expected = 0.25 + swing * 0.4 * 0.25;
+                CHECK (std::abs (host.ons.front().beat - expected) * 60.0 / bpm * 48000.0 <= 1.0);
+            }
             const auto stepBeats = Params::arpRateBeats (host.params.arpRate);
             for (auto& on : host.ons)
             {
@@ -269,7 +289,7 @@ TEST_CASE ("Arp keeps going through loops, jumps, tempo changes and stop/start",
                 worstLate = std::max (worstLate, (double) (host.ons[i].sample - host.ons[i - 1].sample) - stepSamples);
                 worstGrid = std::max (worstGrid, host.gridError (host.ons[i], 0.25));
             }
-            CHECK (worstLate < stepSamples + 256.0); // the next note comes within a step
+            CHECK (worstLate < stepSamples + 0.03 * rate + 256.0); // the next note comes within a step (and 30 ms)
             CHECK (worstGrid <= 1.0);
             CHECK (host.ons.size() > 40);
         }
@@ -327,11 +347,20 @@ TEST_CASE ("Arp keeps going through loops, jumps, tempo changes and stop/start",
                 worstGap = std::max (worstGap, std::abs ((double) (host.ons[i].sample - host.ons[i - 1].sample) - stepSamples));
             CHECK (worstGap <= 1.5);
 
-            // Play from the top: the first note is on beat 1, then the grid carries on
+            // Play from the top: beat 1 gets a note, unless one started under 30 ms before
+            // (then that one counts, rather than a double note); after that the song's grid
             REQUIRE (i < host.ons.size());
-            CHECK (host.ons[i].sample == restartAt);
-            for (++i; i < host.ons.size(); ++i)
-                CHECK (std::abs ((double) (host.ons[i].sample - host.ons[i - 1].sample) - stepSamples) <= 1.5);
+            const auto sinceLast = (double) (restartAt - host.ons[i - 1].sample) / rate;
+            if (sinceLast < 0.03)
+                CHECK (host.ons[i].sample == restartAt + (long long) std::ceil (stepSamples - 1.0e-6));
+            else
+                CHECK (host.ons[i].sample == restartAt);
+            for (; i < host.ons.size(); ++i)
+                CHECK (host.gridError (host.ons[i], 0.25) <= 1.0);
+
+            // And never two notes almost on top of each other
+            for (size_t k = 1; k < host.ons.size(); ++k)
+                CHECK ((double) (host.ons[k].sample - host.ons[k - 1].sample) / rate >= 0.03);
         }
     }
 
@@ -413,6 +442,8 @@ TEST_CASE ("Synced LFO lands on the beat at every tempo and sample rate", "[temp
                         {
                             // The peak-hold window adds up to one note cycle of lateness; take half of it off
                             const auto errorMs = std::abs ((double) i - window * 0.5 - expected) / rate * 1000.0;
+                            if (juce::SystemStats::getEnvironmentVariable ("DINYTH_VERBOSE", {}).isNotEmpty() && errorMs > 0.5)
+                                std::printf ("    LFO beat %d: %.2f ms (%s)\n", b, ((double) i - window * 0.5 - expected) / rate * 1000.0, where.toRawUTF8());
                             worst.update (errorMs, where);
                             ++found;
                             ++edges;
@@ -424,7 +455,9 @@ TEST_CASE ("Synced LFO lands on the beat at every tempo and sample rate", "[temp
             }
     std::printf ("[tempo] synced LFO: %d beats checked, worst %.2f ms from the beat\n", edges, worst.value);
     INFO (worst.where);
-    CHECK (worst.value < 1.5);
+    // Always a little late, never early: the 300 Hz smoothing that stops the LFO clicking softens
+    // its edge, and the oversampling filters add a few samples
+    CHECK (worst.value < 1.0);
 }
 
 TEST_CASE ("Delay echoes land on the note value at every tempo", "[tempo]")
@@ -432,7 +465,7 @@ TEST_CASE ("Delay echoes land on the note value at every tempo", "[tempo]")
     Worst worst;
     int checks = 0;
     for (auto rate : { 44100.0, 48000.0, 96000.0 })
-        for (auto bpm : { 30.0, 60.0, 87.5, 124.0, 140.0, 174.0, 200.0 })
+        for (auto bpm : { 15.0, 20.0, 30.0, 60.0, 87.5, 124.0, 140.0, 174.0, 200.0 })
             for (int division = 0; division < 8; ++division)
             {
                 dsp::FxChain fx;
@@ -481,22 +514,20 @@ TEST_CASE ("Pump ducks on the beat at every tempo", "[tempo]")
         for (auto bpm : { 60.0, 87.5, 124.0, 140.0, 174.0, 200.0 })
             for (int pumpRate = 0; pumpRate < 3; ++pumpRate)
             {
-                dsp::FxChain fx;
-                fx.prepare (rate, 512);
-                EngineParams p;
-                p.pumpOn = true;
-                p.pumpAmount = 1.0f;
-                p.pumpRate = pumpRate;
+                // The pump on its own (the full rack would block a steady test signal)
+                dsp::Pump pump;
+                pump.prepare ((float) rate);
+                const auto cycleBeats = Params::pumpRateBeats (pumpRate);
                 TempoInfo tempo;
                 tempo.bpm = bpm;
                 tempo.isPlaying = true;
-                const auto cycleSamples = Params::pumpRateBeats (pumpRate) * 60.0 / bpm * rate;
+                const auto cycleSamples = cycleBeats * 60.0 / bpm * rate;
                 const auto total = (int) (cycleSamples * 6.0);
                 std::vector<float> l ((size_t) total, 0.5f), r ((size_t) total, 0.5f);
                 for (int start = 0; start < total; start += 441)
                 {
                     tempo.ppqAtBlockStart = (double) start / rate * bpm / 60.0;
-                    fx.process (l.data() + start, r.data() + start, std::min (441, total - start), p, tempo);
+                    pump.process (l.data() + start, r.data() + start, std::min (441, total - start), 1.0f, cycleBeats, tempo, true);
                 }
                 // The duck starts on each beat: find where the level first starts to drop
                 for (int c = 2; c < 6; ++c)
@@ -515,7 +546,7 @@ TEST_CASE ("Pump ducks on the beat at every tempo", "[tempo]")
     std::printf ("[tempo] pump: %d ducks checked, worst %.2f ms from the beat\n", checks, worst.value);
     INFO (worst.where);
     CHECK (checks == 3 * 6 * 3 * 4);
-    CHECK (worst.value < 1.0);
+    CHECK (worst.value < 0.6);
 }
 
 TEST_CASE ("The whole synth stays in time with the arp at different tempos", "[tempo]")
@@ -557,10 +588,11 @@ TEST_CASE ("The whole synth stays in time with the arp at different tempos", "[t
             }
 
             const auto stepSamples = 0.25 * 60.0 / bpm * rate;
-            for (int s = 2; s < 30; ++s)
+            for (int s = 0; s < 30; ++s)
             {
-                const auto expected = s * stepSamples;
-                for (auto i = (int) (expected - stepSamples * 0.3); i < (int) (expected + stepSamples * 0.3); ++i)
+                // The chord came 10 samples after beat 1, close enough to play straight away
+                const auto expected = s == 0 ? 10.0 : s * stepSamples;
+                for (auto i = std::max (0, (int) (expected - stepSamples * 0.3)); i < (int) (expected + stepSamples * 0.3); ++i)
                     if (out[(size_t) i] > 0.02f)
                     {
                         worst.update (std::abs (i - expected) / rate * 1000.0, juce::String (bpm) + " BPM, " + juce::String (rate) + " Hz");
@@ -571,6 +603,104 @@ TEST_CASE ("The whole synth stays in time with the arp at different tempos", "[t
         }
     std::printf ("[tempo] end to end: %d arp notes heard, worst %.2f ms from the grid\n", onsets, worst.value);
     INFO (worst.where);
-    CHECK (onsets == 3 * 2 * 28);
-    CHECK (worst.value < 1.0);
+    CHECK (onsets == 3 * 2 * 30);
+    CHECK (worst.value < 0.3);
+}
+
+TEST_CASE ("A chord on the beat starts on the beat, even if the host rounds it a sample late", "[tempo]")
+{
+    // 124 BPM, 1/16: a step is 121 ms. Press at a grid line moved by each offset.
+    const double rate = 48000.0, bpm = 124.0;
+    const auto stepSamples = 0.25 * 60.0 / bpm * rate;
+    struct Case
+    {
+        double offsetSamples;
+        double expectedFromGrid; // where the first note should be, in samples from the grid line
+    };
+    const Case cases[] = {
+        { -1.0, 0.0 },                       // a sample early: on the grid line
+        { 0.0, 0.0 }, { 1.0, 1.0 }, { 5.0, 5.0 }, // on it or just after: straight away
+        { 0.02 * rate, 0.02 * rate },        // 20 ms late (a human): straight away
+        { 0.04 * rate, stepSamples },        // 40 ms late: wait for the next step
+    };
+    for (auto& c : cases)
+    {
+        ArpHost host (rate);
+        host.songState.bpm = bpm;
+        const auto gridSample = 8.0 * stepSamples; // beat 2
+        const auto press = (long long) std::llround (gridSample + c.offsetSamples);
+        host.run (2.0, 512, ((double) press + 0.25) / rate);
+        INFO ("Offset " << c.offsetSamples << " samples");
+        REQUIRE (! host.ons.empty());
+        CHECK (std::abs ((double) host.ons[0].sample - (gridSample + c.expectedFromGrid)) <= 1.0);
+        for (size_t i = 1; i < host.ons.size(); ++i)
+            CHECK (host.gridError (host.ons[i], 0.25) <= 1.0);
+    }
+}
+
+TEST_CASE ("The whole synth carries on cleanly through loops", "[tempo]")
+{
+    // Arp, synced LFO on the volume and the pump, all at once, with Waveform looping
+    for (auto loopBeats : { 16.0, 6.5 }) // a 4-bar loop, and an odd one that cuts every rhythm short
+    {
+        PluginProcessor plugin;
+        for (auto [id, v] : std::vector<std::pair<const char*, float>> {
+                 { Params::ID::arpOn, 1.0f }, { Params::ID::lfoSync, 1.0f }, { Params::ID::lfoShape, 1.0f },
+                 { Params::ID::lfoDivision, 5.0f }, { Params::ID::lfoAmp, 0.6f }, { Params::ID::pumpOn, 1.0f },
+                 { Params::ID::cutoff, 1200.0f }, { Params::ID::vintage, 0.0f } })
+            render::setParam (plugin, id, v);
+        const double rate = 48000.0, bpm = 124.0;
+        render::SongPlayHead song;
+        song.bpm = bpm;
+        plugin.setPlayHead (&song);
+        plugin.setPlayConfigDetails (0, 2, rate, 512);
+        plugin.prepareToPlay (rate, 512);
+
+        const auto loopSamples = loopBeats * 60.0 / bpm * rate;
+        const auto total = (int) (loopSamples * 3.0);
+        std::vector<float> out ((size_t) total);
+        std::vector<int> notesPerPass (3, 0);
+        juce::AudioBuffer<float> buffer (2, 512);
+        double ppq = 0.0;
+        int last = -1;
+        for (int start = 0; start < total; start += 512)
+        {
+            const auto length = std::min (512, total - start);
+            buffer.setSize (2, length, false, false, true);
+            buffer.clear();
+            juce::MidiBuffer midi;
+            if (start == 0)
+                for (auto n : { 48, 55, 60 })
+                    midi.addEvent (juce::MidiMessage::noteOn (1, n, 0.9f), 0);
+            if (ppq >= loopBeats)
+                ppq -= loopBeats; // Waveform jumps back to the loop start
+            song.ppq = ppq;
+            plugin.processBlock (buffer, midi);
+            ppq += length * bpm / 60.0 / rate;
+            for (int i = 0; i < length; ++i)
+                out[(size_t) (start + i)] = buffer.getSample (0, i);
+            const auto n = plugin.getArpNote();
+            if (n >= 0 && n != last)
+                ++notesPerPass[(size_t) std::min (2, (int) (start / loopSamples))];
+            last = n;
+        }
+        INFO ("Loop of " << loopBeats << " beats");
+        // The arp plays just as much on the second and third time round
+        CHECK (notesPerPass[1] >= notesPerPass[0] - 2);
+        CHECK (notesPerPass[2] >= notesPerPass[0] - 2);
+
+        // No click where it loops: the steepest step there is no worse than anywhere else
+        auto steepest = [&] (double from, double to) {
+            float most = 0.0f;
+            for (auto i = std::max (1, (int) from); i < std::min (total, (int) to); ++i)
+                most = std::max (most, std::abs (out[(size_t) i] - out[(size_t) i - 1]));
+            return most;
+        };
+        const auto everywhere = steepest (0.3 * loopSamples, 0.9 * loopSamples);
+        for (int pass = 1; pass < 3; ++pass)
+        {
+            const auto at = pass * loopSamples;
+            CHECK (steepest (at - 0.01 * rate, at + 0.05 * rate) <= everywhere * 1.5f);
+        }
+    }
 }

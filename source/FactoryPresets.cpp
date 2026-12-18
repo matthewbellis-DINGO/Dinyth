@@ -234,7 +234,7 @@ const std::vector<FactoryPreset>& factoryPresets()
             { filterDrive, 0.6f }, { driveOn, 1.0f }, { driveAmount, 0.4f } } },
 
         //======================================================================== Plucks & Arps
-        { "Juno Pluck", "Plucks & Arps", { { masterVolume, 8.5f },
+        { "Juno Pluck", "Plucks & Arps", { { masterVolume, 9.8f },
             { cutoff, 420.0f }, { resonance, 0.15f }, { filterEnv, 0.55f }, { fDecay, 0.25f }, { fSustain, 0.0f },
             { aDecay, 0.6f }, { aSustain, 0.0f }, { aRelease, 0.3f },
             { chorusMode, 1.0f }, { delayOn, 1.0f }, { delayTime, 3.0f }, { delayMix, 0.25f },
@@ -262,7 +262,7 @@ const std::vector<FactoryPreset>& factoryPresets()
             { pumpOn, 1.0f }, { pumpAmount, 0.4f } } },
 
         // A rave chord stab: three detuned saws, a short snap and a room
-        { "Chord Stab", "Plucks & Arps", { { masterVolume, 5.0f },
+        { "Chord Stab", "Plucks & Arps", { { masterVolume, 7.4f },
             { uniVoices, 2.0f }, { uniDetune, 0.3f }, { cutoff, 1800.0f }, { resonance, 0.2f },
             { filterEnv, 0.4f }, { fDecay, 0.2f }, { fSustain, 0.0f },
             { aDecay, 0.35f }, { aSustain, 0.0f }, { aRelease, 0.2f },
@@ -270,7 +270,7 @@ const std::vector<FactoryPreset>& factoryPresets()
 
         //======================================================================== FX
         // Each note starts two octaves up and dives: pew pew
-        { "Laser Zap", "FX", { { masterVolume, 6.0f },
+        { "Laser Zap", "FX", { { masterVolume, 7.7f },
             { pEnvAmount, 24.0f }, { pEnvDecay, 0.09f }, { cutoff, 5000.0f }, { resonance, 0.3f },
             { aDecay, 0.35f }, { aSustain, 0.0f }, { aRelease, 0.2f },
             { delayOn, 1.0f }, { delayTime, 2.0f }, { delayFeedback, 0.45f }, { delayMix, 0.3f } } },

@@ -15,10 +15,15 @@ namespace dsp
         void prepare (double sampleRate);
         void reset();
 
-        void process (juce::MidiBuffer& midi, int numSamples, const EngineParams& params, const TempoInfo& tempo);
+        // Reads the incoming MIDI and returns what the synth should play (its own buffer, so the
+        // host's buffer is never swapped or grown on the audio thread)
+        const juce::MidiBuffer& process (const juce::MidiBuffer& midi, int numSamples, const EngineParams& params, const TempoInfo& tempo);
 
         // For the screen: the note the arp is playing now (-1 for none)
         int playingNote() const { return currentNote.load(); }
+
+        // Playing a pattern right now (audio thread only)
+        bool isRunning() const { return running; }
 
     private:
         struct Held
@@ -27,7 +32,9 @@ namespace dsp
             float velocity;
         };
 
-        void handleNoteOn (int note, float velocity, int sample, bool hold, bool playing, double beat, double stepBeats);
+        void handleNoteOn (int note, float velocity, bool hold, bool playing, double beat, double stepBeats, double lateBeats, float swing);
+        void startRunning (bool hostPlaying, double beat, double stepBeats, double lateBeats, float swing);
+        void addPhysical (int note, float velocity);
         void handleNoteOff (int note, int sample, bool hold);
         void stopAll (int sample);
         void advanceTo (int target, double startBeat, double beatsPerSample, const EngineParams& params);

@@ -1,5 +1,6 @@
 #include "helpers/render_helpers.h"
 #include <catch2/catch_test_macros.hpp>
+#include <cstdio>
 #include <map>
 #include <set>
 
@@ -68,18 +69,35 @@ TEST_CASE ("Every factory preset plays cleanly", "[sound][presets]")
 
     const auto& list = factoryPresets();
     REQUIRE (list.size() > 0);
+    float mostSquash = 0.0f;
+    double mostDc = 0.0;
+    juce::String squashWhere, dcWhere;
 
     for (int i = 0; i < (int) list.size(); ++i)
     {
         PluginProcessor plugin;
         plugin.presets.loadFactory (i);
+        plugin.takeLimiterReductionDb();
         auto result = render::play (plugin, render::phrase(), 6.0);
 
         INFO ("Preset: " << list[(size_t) i].name);
         CHECK (result.finite);
-        CHECK (result.peak <= 1.0f);
         CHECK (result.rms > 0.005f);
-        CHECK (std::abs (result.dc) < 0.02);
+        // The safety limiter always keeps the peak under 0 dB, so check how hard it had to work:
+        // a well-made preset barely touches it
+        const auto squash = plugin.takeLimiterReductionDb();
+        CHECK (squash < 1.0f);
+        CHECK (std::abs (result.dc) < 0.002);
+        if (squash > mostSquash)
+        {
+            mostSquash = squash;
+            squashWhere = list[(size_t) i].name;
+        }
+        if (std::abs (result.dc) > mostDc)
+        {
+            mostDc = std::abs (result.dc);
+            dcWhere = list[(size_t) i].name;
+        }
 
         if (folderPath.isNotEmpty())
         {
@@ -88,6 +106,8 @@ TEST_CASE ("Every factory preset plays cleanly", "[sound][presets]")
             render::writeWav (result.audio, folder.getChildFile (name));
         }
     }
+    std::printf ("[sound] presets: the limiter turned things down by at most %.2f dB (%s); biggest DC offset %.5f (%s)\n",
+                 mostSquash, squashWhere.toRawUTF8(), mostDc, dcWhere.toRawUTF8());
 }
 
 TEST_CASE ("Preset names are unique and every value is a real setting", "[presets]")
@@ -112,6 +132,8 @@ TEST_CASE ("Preset names are unique and every value is a real setting", "[preset
 
 TEST_CASE ("Every setting at its lowest and highest stays safe", "[sound][extremes]")
 {
+    float worstExtreme = 0.0f;
+    juce::String extremeWhere;
     PluginProcessor reference;
     for (auto* param : reference.getParameters())
     {
@@ -121,26 +143,41 @@ TEST_CASE ("Every setting at its lowest and highest stays safe", "[sound][extrem
         {
             PluginProcessor plugin;
             plugin.apvts.getParameter (ranged->getParameterID())->setValueNotifyingHost (normalised);
+            plugin.takeLimiterReductionDb();
             auto result = render::play (plugin, { { 0.0, 0.5, 36 }, { 0.0, 0.5, 60 }, { 0.1, 0.4, 96 } }, 1.0);
             INFO ("Setting: " << ranged->getParameterID() << " at " << normalised);
             CHECK (result.finite);
-            CHECK (result.peak <= 1.0f);
+            // The limiter hides a blow-up from the peak, so look at how hard it worked instead
+            // (+12 dB of volume legitimately pushes it a few dB; a runaway filter would be 40+)
+            const auto squash = plugin.takeLimiterReductionDb();
+            CHECK (squash < 12.0f);
+            if (squash > worstExtreme)
+            {
+                worstExtreme = squash;
+                extremeWhere = ranged->getParameterID() + " at " + juce::String (normalised);
+            }
         }
     }
+    std::printf ("[sound] extremes: the limiter turned things down by at most %.1f dB (%s)\n", worstExtreme, extremeWhere.toRawUTF8());
 }
 
 TEST_CASE ("Random sounds are always safe", "[sound][presets]")
 {
+    float worstRandom = 0.0f;
     for (int i = 0; i < 12; ++i)
     {
         PluginProcessor plugin;
         plugin.presets.randomise();
+        plugin.takeLimiterReductionDb();
         auto result = render::play (plugin, render::phrase(), 4.0);
         INFO ("Random sound " << i << ": " << plugin.presets.getCurrentName());
         CHECK (result.finite);
-        CHECK (result.peak <= 1.0f);
         CHECK (result.rms > 0.002f);
+        const auto squash = plugin.takeLimiterReductionDb();
+        CHECK (squash < 3.0f); // not so loud that the limiter has to clamp it hard
+        worstRandom = std::max (worstRandom, squash);
     }
+    std::printf ("[sound] random sounds: the limiter turned things down by at most %.2f dB\n", worstRandom);
 }
 
 TEST_CASE ("High notes stay clean (for the aliasing check)", "[sound][alias]")
@@ -184,7 +221,7 @@ TEST_CASE ("A big patch runs well faster than real time", "[cpu]")
     const auto seconds = (juce::Time::getMillisecondCounterHiRes() - start) / 1000.0;
     INFO ("10 s of 8 notes x 4-voice stack with every effect took " << seconds << " s");
     WARN ("CPU: 10 s of the heaviest patch rendered in " << seconds << " s (" << (seconds * 10.0) << "% of one core)");
-    CHECK (seconds < 10.0);
+    CHECK (seconds < 2.5); // 25% of one core, on a slow machine, for the heaviest patch there is
 }
 
 TEST_CASE ("Switching Hold off stops a held arp", "[sound]")
