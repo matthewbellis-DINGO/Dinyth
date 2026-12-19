@@ -1,6 +1,7 @@
 #include "helpers/render_helpers.h"
 #include <catch2/catch_test_macros.hpp>
 #include <cstdio>
+#include <set>
 #include <juce_dsp/juce_dsp.h>
 
 // The things that separate a good synth from a toy: in tune, no clicks, no stuck notes, sounds
@@ -1077,4 +1078,107 @@ TEST_CASE ("A note that has to steal a voice starts on time", "[quality][voices]
     std::printf ("[quality] stolen note starts %.2f ms after a free one\n", (onset[1] - onset[0]) * 1000.0);
     CHECK (onset[0] > 2.99);
     CHECK (std::abs (onset[1] - onset[0]) < 0.0003);
+}
+
+namespace
+{
+    // Energy in a narrow band around a frequency (dB), from the average spectrum
+    double bandDb (const Take& t, double from, double to, double hz, double width = 0.02)
+    {
+        constexpr int order = 12;
+        const auto power = spectrum (t, from, to, order);
+        const auto binHz = t.rate / (1 << order);
+        double sum = 0.0;
+        for (int k = (int) std::floor (hz * (1.0 - width) / binHz); k <= (int) std::ceil (hz * (1.0 + width) / binHz); ++k)
+            if (k > 0 && k < (int) power.size())
+                sum += power[(size_t) k];
+        return 10.0 * std::log10 (sum + 1.0e-30);
+    }
+
+    double noteHz (int note) { return 440.0 * std::pow (2.0, (note - 69) / 12.0); }
+}
+
+TEST_CASE ("A note starts the same on a fresh voice as on one that played before", "[quality][voices]")
+{
+    // A slow filter swell with a long filter release. The first note's filter is still letting
+    // go when its voice is used again: the new note must still swell up from closed.
+    auto setUp = [] (PluginProcessor& plugin) {
+        cleanTone (plugin, 200.0f);
+        set (plugin, { { Params::ID::filterEnv, 1.0f }, { Params::ID::fAttack, 0.5f }, { Params::ID::fDecay, 1.0f },
+                       { Params::ID::fSustain, 1.0f }, { Params::ID::fRelease, 3.0f }, { Params::ID::aRelease, 0.05f },
+                       { Params::ID::delayOn, 0.0f }, { Params::ID::reverbOn, 0.0f }, { Params::ID::pEnvAmount, 0.0f } });
+    };
+    PluginProcessor reused, fresh;
+    setUp (reused);
+    setUp (fresh);
+    auto a = renderAt (reused, 48000.0, 512, 1.4, { { 0.0, 0.3, 48 }, { 1.0, 0.4, 52 } });
+    auto b = renderAt (fresh, 48000.0, 512, 1.4, { { 1.0, 0.4, 52 } });
+    const auto onsetReused = rmsDb (a, 1.0, 1.06), onsetFresh = rmsDb (b, 1.0, 1.06);
+    const auto laterReused = rmsDb (a, 1.2, 1.3), laterFresh = rmsDb (b, 1.2, 1.3);
+    std::printf ("[quality] a note's first 60 ms: %.1f dB on a used voice, %.1f dB on a fresh one\n", onsetReused, onsetFresh);
+    CHECK (std::abs (onsetReused - onsetFresh) < 1.0);
+    CHECK (std::abs (laterReused - laterFresh) < 1.0);
+}
+
+TEST_CASE ("In Poly, notes struck together never glide from each other", "[quality][voices]")
+{
+    // A low and a high note at the same moment, glide set to a second: both sound at their own
+    // pitch straight away (there's no earlier note to glide from)
+    double high[2] {}, low[2] {};
+    for (int glide = 0; glide < 2; ++glide)
+    {
+        PluginProcessor plugin;
+        cleanTone (plugin, 18000.0f);
+        set (plugin, { { Params::ID::glide, glide == 1 ? 0.7937f : 0.0f }, { Params::ID::voiceMode, 0.0f } });
+        auto take = renderAt (plugin, 48000.0, 512, 0.6, { { 0.0, 0.6, 36 }, { 0.0, 0.6, 66 } });
+        high[glide] = bandDb (take, 0.15, 0.45, noteHz (66));
+        low[glide] = bandDb (take, 0.15, 0.45, noteHz (36));
+    }
+    std::printf ("[quality] chord struck with glide on: high note %+.1f dB, low note %+.1f dB against glide off\n",
+                 high[1] - high[0], low[1] - low[0]);
+    CHECK (std::abs (high[1] - high[0]) < 3.0);
+    CHECK (std::abs (low[1] - low[0]) < 3.0);
+}
+
+TEST_CASE ("In Poly, a tune still glides from note to note", "[quality][voices]")
+{
+    double target[2] {};
+    for (int glide = 0; glide < 2; ++glide)
+    {
+        PluginProcessor plugin;
+        cleanTone (plugin, 18000.0f);
+        set (plugin, { { Params::ID::glide, glide == 1 ? 0.7937f : 0.0f }, { Params::ID::voiceMode, 0.0f } });
+        auto take = renderAt (plugin, 48000.0, 512, 0.8, { { 0.0, 0.4, 48 }, { 0.5, 0.3, 55 } });
+        target[glide] = bandDb (take, 0.5, 0.6, noteHz (55), 0.01);
+    }
+    std::printf ("[quality] a tune with glide on: the second note's own pitch %+.1f dB against glide off (sliding)\n",
+                 target[1] - target[0]);
+    CHECK (target[1] < target[0] - 6.0);
+}
+
+TEST_CASE ("With the arp on, the sustain pedal holds the keys and never makes its notes ring on", "[quality][arp]")
+{
+    // Pedal down with a 4-note chord, 2 octaves up and down: the arp's notes stay short (no
+    // pile of ringing voices). Let go of the keys: the arp carries on while the pedal is down.
+    // Pedal up: it stops.
+    PluginProcessor plugin;
+    cleanTone (plugin, 2000.0f);
+    set (plugin, { { Params::ID::arpOn, 1.0f }, { Params::ID::arpRate, 3.0f }, { Params::ID::arpOctaves, 2.0f },
+                   { Params::ID::arpMode, 2.0f }, { Params::ID::arpGate, 0.5f }, { Params::ID::aRelease, 0.02f } });
+    Messages pedal { { 0.01, juce::MidiMessage::controllerEvent (1, 64, 127) },
+                     { 2.0, juce::MidiMessage::controllerEvent (1, 64, 0) } };
+    int mostVoices = 0;
+    std::set<int> notesAfterLettingGo;
+    auto take = renderAt (plugin, 48000.0, 512, 2.6, { { 0.0, 1.0, 48 }, { 0.0, 1.0, 52 }, { 0.0, 1.0, 55 }, { 0.0, 1.0, 59 } },
+                          pedal, [&] (double time) {
+                              if (time > 0.2 && time < 1.95)
+                                  mostVoices = std::max (mostVoices, plugin.getActiveVoices());
+                              if (time > 1.2 && time < 1.95 && plugin.getArpNote() >= 0)
+                                  notesAfterLettingGo.insert (plugin.getArpNote());
+                          });
+    std::printf ("[quality] arp with the pedal down: at most %d voices sounding; %d different notes after letting go\n",
+                 mostVoices, (int) notesAfterLettingGo.size());
+    CHECK (mostVoices <= 3);
+    CHECK (notesAfterLettingGo.size() >= 3);
+    CHECK (rmsDb (take, 2.3, 2.6) < -90.0);
 }

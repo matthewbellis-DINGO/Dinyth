@@ -35,6 +35,9 @@ namespace dsp
 
         if (! wasActive)
         {
+            // A free voice starts from nothing: its filter envelope too, even if it was still
+            // letting go after the amp had finished (or a used voice would start brighter)
+            filterEnv.kill();
             for (auto& l : ladder)
                 l.reset();
             for (auto& s : svf)
@@ -346,7 +349,7 @@ namespace dsp
             const auto outLeft = yl * amp * stealGain, outRight = yr * amp * stealGain;
             // A voice that has gone bad (NaN or infinity) stops now and adds nothing, rather than
             // poisoning everything after it
-            if (! (std::isfinite (outLeft) && std::isfinite (outRight)))
+            if (! (isFiniteBits (outLeft) && isFiniteBits (outRight)))
             {
                 kill();
                 for (auto& f : ladder)
@@ -413,6 +416,8 @@ namespace dsp
         bendTarget = 0.0f;
         bend.reset (0.0f);
         lastPitch = -1.0f;
+        previousChord.count = currentChord.count = 0;
+        lastNoteOnTime = -1000000;
         if (oversampler)
             oversampler->reset();
         for (auto& h : hpf)
@@ -446,6 +451,7 @@ namespace dsp
         // A block with no samples can still carry notes; never lose them
         if (numSamples == 0)
         {
+            eventTime = sampleClock;
             for (const auto metadata : midi)
                 handleMidi (metadata.getMessage(), params);
             return;
@@ -462,6 +468,7 @@ namespace dsp
             const auto length = std::min (maxBlock, numSamples - start);
             blockStartSample = start;
             processSlice (start, length, midi, params, start + length >= numSamples);
+            sampleClock += length;
 
             // Leave plenty of headroom: 8 voices of stacked saws add up fast
             mix.applyGain (0, length, outputGain);
@@ -504,6 +511,7 @@ namespace dsp
             position = std::max (position, cursor);
             renderVoices (cursor * osFactor, position * osFactor, params);
             cursor = position;
+            eventTime = sampleClock + position;
             handleMidi (metadata.getMessage(), params);
         }
         renderVoices (cursor * osFactor, numSamples * osFactor, params);
@@ -764,8 +772,8 @@ namespace dsp
     {
         // Exactly what a per-sample smoother would do over `length` samples, then a straight line.
         // (A bad number that got in once is dropped, so it can't stay for ever.)
-        if (! std::isfinite (smoother.value))
-            smoother.value = std::isfinite (target) ? target : 0.0f;
+        if (! isFiniteBits (smoother.value))
+            smoother.value = isFiniteBits (target) ? target : 0.0f;
         const auto start = smoother.value;
         smoother.coef = length == chunkSize ? smoothChunk : std::pow (smoothPerSample, (float) length);
         smoother.process (target);
@@ -879,7 +887,16 @@ namespace dsp
                 }
             }
 
-            const auto glideFrom = glideOn && lastPitch >= 0.0f ? lastPitch : -1.0f;
+            // Glide from the nearest note of the chord (or note) played before this one: notes
+            // struck together are one chord, and never glide from each other
+            if (eventTime - lastNoteOnTime > (long long) (0.03 * sampleRate))
+            {
+                previousChord = currentChord;
+                currentChord.count = 0;
+            }
+            lastNoteOnTime = eventTime;
+            const auto glideFrom = glideOn ? previousChord.nearestTo ((float) note) : -1.0f;
+            currentChord.add ((float) note);
             if (voice->isActive() && voice->note != note)
                 voice->steal (note, velocity, glideFrom, stack, stealFadeSamples); // all busy: fade, then start
             else

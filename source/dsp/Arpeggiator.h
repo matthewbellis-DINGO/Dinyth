@@ -49,8 +49,14 @@ namespace dsp
         double sampleRate = 48000.0;
         std::vector<Held> physical; // keys down now, in the order pressed
         std::vector<Held> playing;  // what the arp plays: the keys down, or the held chord
-        std::vector<int> base, pattern; // scratch space for building the pattern
+        std::vector<Held> base, pattern; // scratch space for building the pattern (each step
+                                         // keeps the velocity of the key it came from)
         juce::MidiBuffer output;
+
+        // The sustain pedal. With the arp on it holds the keys you let go of (until it comes up)
+        // instead of reaching the synth, where it would make every arp note ring on.
+        bool pedalDown = false;
+        void pedalUp (int sample, bool hold);
 
         bool wasOn = false;
         bool wasHostPlaying = false;

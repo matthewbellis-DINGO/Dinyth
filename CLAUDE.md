@@ -58,7 +58,10 @@ ceiling 0.966). The oversampler and limiter delays are reported to the host as l
   with a soft clipper in the feedback, the Cytomic SVF (12 dB low/band/high), the analogue-style
   ADSR (attack aims for 1.3; restarting never drops to 0), the pitch decay envelope.
 - `source/dsp/SynthEngine.cpp`: voices, note handling (Poly steals the quietest released note,
-  then the oldest; Mono retriggers; Legato slides), glide, sustain pedal, bend, mod wheel, the
+  then the oldest; Mono retriggers; Legato slides), glide (Poly: notes within 30 ms of each
+  other are one chord; each glides from the nearest note of the chord before, never from its
+  own chord), sustain pedal (with the arp on, the arp takes it: it keeps the keys let go of),
+  bend, mod wheel, the
   global LFO (free or synced; locks to the song position when Waveform plays), Vintage drift,
   the Stack (1-4 copies, detune up to 40 cents, spread). Knob smoothers are per-sample exact
   and reach the voices as `Ramp`s across each 64-sample chunk (`SynthEngine::smoothed`). Macros are added on top of the knobs here and in FxChain (Tone: cutoff
@@ -75,10 +78,12 @@ ceiling 0.966). The oversampler and limiter delays are reported to the host as l
   `LevelMeter::phrase()` at 48 kHz for the loudness, and an 8-note full-velocity chord three
   times (the notes' start points move its peak) for the headroom: the chord may peak at
   `LevelMeter::chordPeakDb` (-1.5 dB) at most; its 20 Hz timer applies the result): Random
-  arrives when it's measured (under a second), and switching Voice mode or the arp re-measures
-  the level (not during preset loads or
-  project reopens: `presets.applying`). Presets never touch the Volume knob: it's
-  yours. The level is saved in projects as `presetLevel`. Loading, and reopening a project, is
+  arrives when it's measured (under a second), and is dropped if a preset or project was
+  loaded since the press. Only loading a preset or Random sets the level: switching Voice mode
+  or the arp never does (round 6 re-measured on those, which undid your own edits by up to
+  24 dB; removed in round 7). A level from a file or project is checked
+  (`PresetManager::safeLevel`: not a number = Init's, else -30..24 dB). Presets never touch
+  the Volume knob: it's yours. The level is saved in projects as `presetLevel`. Loading, and reopening a project, is
   a seqlock (`changeSequence`): the audio thread hears the old sound or the new one, never a mix.
   Presets are told apart by what they are (factory index or file), not by name: a sound of yours
   can be called "Init" (`isCurrent`, `presetIsUser` in projects). Save asks before replacing.
@@ -152,6 +157,10 @@ ceiling 0.966). The oversampler and limiter delays are reported to the host as l
   would allocate.
 - Bypass: silence; coming back, voices stop at once (the output was silent), the arp lets go and
   the effects forget their tails.
+- A free voice starts from nothing, filter envelope included (`filterEnv.kill()` in
+  `Voice::start`), so a note sounds the same on a used voice as on a fresh one.
+- NaN checks use `dsp::isFiniteBits` (looks at the bits), never `std::isfinite`: fast-maths
+  builds (MSVC /fp:fast) may treat `std::isfinite` as always true.
 - Bad numbers: settings from the host are checked (NaN becomes the default), a voice that goes
   bad stops and clears, the effects go silent and empty for a block if anything isn't finite,
   and the engine's smoothers drop a bad value.

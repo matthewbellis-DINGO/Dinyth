@@ -174,6 +174,32 @@ namespace dsp
         std::vector<float> heldVelocities;
         std::vector<int> heldCounts;     // how many sources hold each of those keys
         float lastPitch = -1.0f;
+        // Poly glide: notes struck together (each within 30 ms of the last) are one chord. A note
+        // glides from the nearest note of the chord (or single note) before, never from a note
+        // of its own chord. Fixed size: the audio thread never allocates.
+        struct NoteGroup
+        {
+            static constexpr int capacity = 16;
+            float pitches[capacity] {};
+            int count = 0;
+            void add (float pitch)
+            {
+                if (count < capacity)
+                    pitches[count++] = pitch;
+            }
+            float nearestTo (float pitch) const
+            {
+                auto best = -1.0f;
+                for (int i = 0; i < count; ++i)
+                    if (best < 0.0f || std::abs (pitches[i] - pitch) < std::abs (best - pitch))
+                        best = pitches[i];
+                return best;
+            }
+        };
+        NoteGroup previousChord, currentChord;
+        long long sampleClock = 0;      // host samples since prepare
+        long long eventTime = 0;        // when the MIDI being handled happens, on that clock
+        long long lastNoteOnTime = -1000000;
         int lastVoiceMode = 0;
         bool sustainPedal = false;
         float modWheel = 0.0f;

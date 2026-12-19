@@ -220,9 +220,9 @@ namespace dsp
         void process (float* left, float* right, int numSamples);
         int latencySamples() const { return length - 1; }
         float lowestGain = 1.0f; // how hard it has had to work (read and reset by the processor)
+        static constexpr float ceiling = 0.966f; // nothing louder ever gets out
 
     private:
-        static constexpr float ceiling = 0.966f;
         int length = 72;                       // the look-ahead, in samples
         std::vector<float> delayLeft, delayRight, box; // the sound waits length - 1 samples
         std::vector<long long> minIndex;       // a running minimum of the needed gain over the look-ahead

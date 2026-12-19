@@ -73,8 +73,8 @@ public:
     // The most the safety limiter had to turn the sound down since the last call (dB)
     float takeLimiterReductionDb() { return limiterReductionDb.exchange (0.0f); }
 
-    // Waits until every sound being measured in the background has arrived (tests only: the
-    // plugin picks them up on the screen's timer)
+    // Waits until a Random sound being measured in the background has arrived (tests only: the
+    // plugin picks it up on the screen's timer)
     void finishMeasuringForTests();
 
     // Fills `p` from the settings (public so the tests can use it)
@@ -92,15 +92,6 @@ private:
     struct Measurer;
     static float measureWith (PluginProcessor& meter, const PresetManager::Values& values);
     void applyMeasurements(); // on the screen's thread
-    struct ShapeListener : juce::AudioProcessorValueTreeState::Listener
-    {
-        explicit ShapeListener (PluginProcessor& p) : owner (p) {}
-        void parameterChanged (const juce::String&, float) override;
-        PluginProcessor& owner;
-    };
-    ShapeListener shapeListener { *this };
-    std::atomic<bool> soundShapeChanged { false };
-    bool isMeter = true;
 
     struct KeyEvent
     {

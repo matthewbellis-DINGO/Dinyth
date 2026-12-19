@@ -2,6 +2,7 @@
 
 #include <cmath>
 #include <cstdint>
+#include <cstring>
 #include <vector>
 #include <algorithm>
 
@@ -10,6 +11,21 @@ namespace dsp
 {
     inline constexpr float pi = 3.14159265358979f;
     inline constexpr float twoPi = 6.28318530717959f;
+
+    // True for an ordinary number (not NaN, not infinity). Checked on the bits themselves, so a
+    // fast-maths build (MSVC /fp:fast, GCC -ffast-math) can't decide it's always true.
+    inline bool isFiniteBits (float x) noexcept
+    {
+        std::uint32_t bits;
+        std::memcpy (&bits, &x, sizeof (bits));
+        return (bits & 0x7f800000u) != 0x7f800000u;
+    }
+    inline bool isFiniteBits (double x) noexcept
+    {
+        std::uint64_t bits;
+        std::memcpy (&bits, &x, sizeof (bits));
+        return (bits & 0x7ff0000000000000ull) != 0x7ff0000000000000ull;
+    }
 
     // PolyBLEP: smooths the two samples around a jump in a waveform, so the jump doesn't alias.
     // t is the phase (0 to 1), dt the phase step per sample.

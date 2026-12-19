@@ -196,17 +196,19 @@ TEST_CASE ("Settings are only ever added, never changed or removed", "[state][pa
     }
 }
 
-TEST_CASE ("Reopening a project keeps its level, and switching to Poly re-measures it", "[state][presets]")
+TEST_CASE ("Reopening a project keeps its level, and switching Poly, Mono or the arp never changes it", "[state][presets]")
 {
-    // A mono bass at its own level, saved and reopened: the same level (no re-measuring).
-    // Then switched to Poly: measured again in the background, so chords don't come out too loud.
-    int rolling = -1;
+    // The level belongs to the preset: only loading a preset (or Random) sets it. Switching the
+    // voice mode or the arp, or reopening the project, leaves it alone, even on a sound you've
+    // made darker on purpose (that used to be "measured" back up, by as much as 24 dB).
+    int strings = -1;
     for (int i = 0; i < (int) factoryPresets().size(); ++i)
-        if (factoryPresets()[(size_t) i].name == "Rolling House")
-            rolling = i;
-    REQUIRE (rolling >= 0);
+        if (factoryPresets()[(size_t) i].name == "Sunset Strings")
+            strings = i;
+    REQUIRE (strings >= 0);
     PluginProcessor plugin;
-    plugin.presets.loadFactory (rolling);
+    plugin.presets.loadFactory (strings);
+    render::setParam (plugin, Params::ID::cutoff, 150.0f); // darker, on purpose
     const auto ownLevel = plugin.presets.getLevelDb();
     juce::MemoryBlock saved;
     plugin.getStateInformation (saved);
@@ -214,9 +216,87 @@ TEST_CASE ("Reopening a project keeps its level, and switching to Poly re-measur
     PluginProcessor reopened;
     reopened.setStateInformation (saved.getData(), (int) saved.getSize());
     reopened.finishMeasuringForTests();
-    CHECK (std::abs (reopened.presets.getLevelDb() - ownLevel) < 0.001f);
+    CHECK (juce::exactlyEqual (reopened.presets.getLevelDb(), ownLevel));
 
-    render::setParam (reopened, Params::ID::voiceMode, 0.0f);
-    reopened.finishMeasuringForTests();
-    CHECK (reopened.presets.getLevelDb() < ownLevel - 2.0f); // eight notes at once need less level than one
+    for (auto [id, value] : std::vector<std::pair<const char*, float>> { { Params::ID::voiceMode, 1.0f }, { Params::ID::voiceMode, 0.0f },
+                                                                         { Params::ID::voiceMode, 2.0f }, { Params::ID::arpOn, 1.0f },
+                                                                         { Params::ID::arpOn, 0.0f }, { Params::ID::voiceMode, 0.0f } })
+    {
+        render::setParam (reopened, id, value);
+        render::play (reopened, { { 0.0, 0.2, 60 } }, 0.3);
+        reopened.finishMeasuringForTests();
+        INFO (id << " = " << value);
+        CHECK (juce::exactlyEqual (reopened.presets.getLevelDb(), ownLevel));
+    }
+}
+
+TEST_CASE ("A Random sound never replaces a preset you picked after pressing it", "[state][presets]")
+{
+    // Random arrives a moment later (it's measured first). Picking a preset in that moment wins.
+    PluginProcessor plugin, expected;
+    const auto pick = (int) factoryPresets().size() / 2;
+    expected.presets.loadFactory (pick);
+    plugin.presets.randomise();
+    plugin.presets.loadFactory (pick);
+    plugin.finishMeasuringForTests();
+    CHECK (plugin.presets.getCurrentName() == factoryPresets()[(size_t) pick].name);
+    CHECK (juce::exactlyEqual (plugin.presets.getLevelDb(), expected.presets.getLevelDb()));
+    for (auto* param : plugin.getParameters())
+        if (auto* p = dynamic_cast<juce::RangedAudioParameter*> (param))
+        {
+            INFO ("Setting: " << p->getParameterID());
+            CHECK (juce::exactlyEqual (p->getValue(), expected.apvts.getParameter (p->getParameterID())->getValue()));
+        }
+
+    // Pressing Random again after picking still works
+    plugin.presets.randomise();
+    plugin.finishMeasuringForTests();
+    CHECK (plugin.presets.getCurrentName().startsWith ("Random"));
+}
+
+TEST_CASE ("A broken level in a preset file or a project never silences Dinyth", "[state][presets]")
+{
+    const auto scratch = juce::File::getSpecialLocation (juce::File::tempDirectory).getChildFile ("DinythBadLevels");
+    scratch.deleteRecursively();
+    PresetManager::setUserFolderForTests (scratch);
+    PluginProcessor maker;
+    REQUIRE (maker.presets.saveUser ("Broken"));
+    const auto file = PresetManager::userFileFor ("Broken");
+    auto xml = juce::parseXML (file);
+    REQUIRE (xml != nullptr);
+
+    auto check = [] (PluginProcessor& plugin) {
+        const auto level = plugin.presets.getLevelDb();
+        CHECK (std::isfinite (level));
+        CHECK (level >= -30.0f);
+        CHECK (level <= 24.0f);
+        auto r = render::play (plugin, render::phrase(), 4.0);
+        CHECK (r.finite);
+        CHECK (r.rms > 1.0e-4f); // not silent
+        CHECK (r.peak <= 1.0f);
+    };
+
+    for (auto* bad : { "inf", "-inf", "nan", "1e30", "-1e30", "banana" })
+    {
+        INFO ("level=\"" << bad << "\"");
+        xml->setAttribute ("level", bad);
+        REQUIRE (xml->writeTo (file));
+        PluginProcessor plugin;
+        plugin.presets.loadUserFile (file);
+        check (plugin);
+
+        // The same in a project
+        juce::MemoryBlock data;
+        maker.getStateInformation (data);
+        auto state = PluginProcessor::getXmlFromBinary (data.getData(), (int) data.getSize());
+        REQUIRE (state != nullptr);
+        state->setAttribute ("presetLevel", bad);
+        juce::MemoryBlock broken;
+        PluginProcessor::copyXmlToBinary (*state, broken);
+        PluginProcessor reopened;
+        reopened.setStateInformation (broken.getData(), (int) broken.getSize());
+        check (reopened);
+    }
+    PresetManager::setUserFolderForTests ({});
+    scratch.deleteRecursively();
 }

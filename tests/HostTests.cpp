@@ -4,6 +4,8 @@
 #include <cstdio>
 #include <cstdlib>
 #include <new>
+#include <dsp/Arpeggiator.h>
+#include <map>
 
 // The odd things real hosts do, and real-time safety: the audio thread must never allocate.
 
@@ -11,10 +13,10 @@
 // Every allocation in the test program goes through here, so we can count the ones made while
 // the plugin is processing audio (on this thread only). Not in sanitizer builds: those bring
 // their own malloc and new, and these hooks would fight them.
-#if defined(__SANITIZE_ADDRESS__)
+#if defined(__SANITIZE_ADDRESS__) || defined(__SANITIZE_THREAD__)
     #define DINYTH_COUNT_ALLOCATIONS 0
 #elif defined(__has_feature)
-    #if __has_feature(address_sanitizer)
+    #if __has_feature(address_sanitizer) || __has_feature(thread_sanitizer)
         #define DINYTH_COUNT_ALLOCATIONS 0
     #endif
 #endif
@@ -1107,4 +1109,101 @@ TEST_CASE ("Bar-long LFO cycles stay right when the host gives no bar number (VS
         else
             CHECK (loudness (start + 0.2, start + length - 0.2) < 0.01f);
     }
+}
+
+TEST_CASE ("The arp plays each key at its own velocity, even the same note an octave apart", "[host][arp]")
+{
+    // C3 soft and C4 hard: the C3 steps are soft and the C4 steps hard (they're the same note
+    // name, but different keys)
+    dsp::Arpeggiator arp;
+    arp.prepare (48000.0);
+    EngineParams p;
+    p.arpOn = true;
+    p.arpRate = 3; // 1/16
+    p.arpOctaves = 1;
+    p.arpMode = 0; // Up
+    p.arpGate = 0.5f;
+    TempoInfo tempo;
+    tempo.bpm = 120.0;
+    std::map<int, std::vector<float>> velocities;
+    for (int block = 0; block < 100; ++block)
+    {
+        juce::MidiBuffer in;
+        if (block == 0)
+        {
+            in.addEvent (juce::MidiMessage::noteOn (1, 48, 0.2f), 0);
+            in.addEvent (juce::MidiMessage::noteOn (1, 60, 1.0f), 0);
+        }
+        for (const auto m : arp.process (in, 512, p, tempo))
+            if (m.getMessage().isNoteOn())
+                velocities[m.getMessage().getNoteNumber()].push_back (m.getMessage().getFloatVelocity());
+    }
+    REQUIRE (velocities[48].size() >= 4);
+    REQUIRE (velocities[60].size() >= 4);
+    for (auto v : velocities[48])
+        CHECK (std::abs (v - 0.2f) < 0.02f);
+    for (auto v : velocities[60])
+        CHECK (std::abs (v - 1.0f) < 0.02f);
+}
+
+TEST_CASE ("The sound never depends on what the screen's thread is doing", "[host][realtime]")
+{
+    // The same session twice: once with the screen's thread doing everything it can between
+    // blocks (finishing any background work), once with it doing nothing at all (as in an
+    // offline export, where it can be stalled). Every switch, a preset change and knob moves
+    // are automated. The two must match sample for sample.
+    std::vector<float> takes[2];
+    for (int run = 0; run < 2; ++run)
+    {
+        PluginProcessor plugin;
+        plugin.presets.loadFactory (3);
+        plugin.setPlayConfigDetails (0, 2, 48000.0, 512);
+        plugin.prepareToPlay (48000.0, 512);
+        juce::AudioBuffer<float> buffer (2, 512);
+        const auto notes = render::phrase();
+        for (int block = 0; block < 1100; ++block)
+        {
+            const auto start = block * 512;
+            juce::MidiBuffer midi;
+            for (int rep = 0; rep < 3; ++rep)
+                for (auto& n : notes)
+                {
+                    const auto on = (int) ((n.start + 4.0 * rep) * 48000.0), off = (int) ((n.start + n.length + 4.0 * rep) * 48000.0);
+                    if (on >= start && on < start + 512)
+                        midi.addEvent (juce::MidiMessage::noteOn (1, n.note, n.velocity), on - start);
+                    if (off >= start && off < start + 512)
+                        midi.addEvent (juce::MidiMessage::noteOff (1, n.note), off - start);
+                }
+            switch (block)
+            {
+                case 100: render::setParam (plugin, Params::ID::voiceMode, 1.0f); break;
+                case 200: render::setParam (plugin, Params::ID::voiceMode, 0.0f); break;
+                case 300: render::setParam (plugin, Params::ID::arpOn, 1.0f); break;
+                case 420: render::setParam (plugin, Params::ID::arpOn, 0.0f); break;
+                case 500: render::setParam (plugin, Params::ID::cutoff, 400.0f); break;
+                case 560: render::setParam (plugin, Params::ID::voiceMode, 2.0f); break;
+                case 640: plugin.presets.loadFactory (7); break;
+                case 700: render::setParam (plugin, Params::ID::voiceMode, 0.0f); break;
+                case 800: render::setParam (plugin, Params::ID::arpOn, 1.0f); break;
+                case 950: render::setParam (plugin, Params::ID::arpOn, 0.0f); break;
+                default: break;
+            }
+            buffer.clear();
+            plugin.processBlock (buffer, midi);
+            takes[run].insert (takes[run].end(), buffer.getReadPointer (0), buffer.getReadPointer (0) + 512);
+            takes[run].insert (takes[run].end(), buffer.getReadPointer (1), buffer.getReadPointer (1) + 512);
+            if (run == 0)
+                plugin.finishMeasuringForTests();
+        }
+    }
+    REQUIRE (takes[0].size() == takes[1].size());
+    size_t firstDifference = takes[0].size();
+    for (size_t i = 0; i < takes[0].size(); ++i)
+        if (! juce::exactlyEqual (takes[0][i], takes[1][i]))
+        {
+            firstDifference = i;
+            break;
+        }
+    INFO ("first difference " << (double) (firstDifference / 1024) * 512.0 / 48000.0 << " s in");
+    CHECK (firstDifference == takes[0].size());
 }

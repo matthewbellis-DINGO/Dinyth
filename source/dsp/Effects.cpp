@@ -927,7 +927,9 @@ namespace dsp
 
         pump.process (left, right, numSamples, p.pumpAmount, Params::pumpRateBeats (p.pumpRate), tempo, p.pumpOn);
 
-        const auto target = dbToGain (p.masterVolumeDb + p.presetLevelDb);
+        // (a level that isn't a number would make the volume NaN for ever: treat it as 0 dB)
+        const auto levelDb = p.masterVolumeDb + p.presetLevelDb;
+        const auto target = dbToGain (isFiniteBits (levelDb) ? juce::jlimit (-120.0f, 36.0f, levelDb) : 0.0f);
         if (firstBlock)
         {
             volume.reset (target); // start at the right level, not glide to it from 0 dB
@@ -944,7 +946,7 @@ namespace dsp
 
         // A NaN or infinity anywhere (it would ring round the delay and reverb for ever): this
         // block goes silent and the effects start again empty
-        if (! std::isfinite (sum))
+        if (! isFiniteBits (sum))
         {
             std::fill (left, left + numSamples, 0.0f);
             std::fill (right, right + numSamples, 0.0f);

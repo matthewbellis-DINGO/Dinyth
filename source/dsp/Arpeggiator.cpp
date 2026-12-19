@@ -18,6 +18,7 @@ namespace dsp
     {
         physical.clear();
         playing.clear();
+        pedalDown = false;
         running = false;
         noteOn = -1;
         stepIndex = 0;
@@ -51,18 +52,18 @@ namespace dsp
         base.clear();
         pattern.clear();
         for (auto& h : playing)
-            base.push_back (h.note);
+            base.push_back (h);
         if (base.empty())
             return;
 
         const auto mode = p.arpMode;
         if (mode != 4) // every mode except "As Played" goes low to high
-            std::sort (base.begin(), base.end());
+            std::sort (base.begin(), base.end(), [] (const Held& a, const Held& b) { return a.note < b.note; });
 
         for (int octave = 0; octave < juce::jlimit (1, 3, p.arpOctaves); ++octave)
-            for (auto n : base)
-                if (n + 12 * octave <= 127)
-                    pattern.push_back (n + 12 * octave);
+            for (auto& h : base)
+                if (h.note + 12 * octave <= 127)
+                    pattern.push_back ({ h.note + 12 * octave, h.velocity });
 
         if (mode == 1) // Down
             std::reverse (pattern.begin(), pattern.end());
@@ -106,12 +107,19 @@ namespace dsp
                 running = false;
                 playing.clear();
                 currentNote.store (-1);
+                // The pedal is down: from now on the synth holds notes with it again
+                if (pedalDown)
+                    output.addEvent (juce::MidiMessage::controllerEvent (1, 64, 127), 0);
             }
             wasOn = false;
 
             for (const auto metadata : midi)
             {
                 const auto m = metadata.getMessage();
+                if (m.isSustainPedalOn())
+                    pedalDown = true;
+                else if (m.isSustainPedalOff())
+                    pedalDown = false;
                 if (m.isNoteOn())
                     addPhysical (m.getNoteNumber(), m.getFloatVelocity());
                 else if (m.isAllNotesOff() || m.isAllSoundOff())
@@ -133,6 +141,9 @@ namespace dsp
         // arpeggiate them straight away (if keys are down)
         if (! wasOn)
         {
+            // The pedal is the arp's now: the synth lets go of what it was holding with it
+            if (pedalDown)
+                output.addEvent (juce::MidiMessage::controllerEvent (1, 64, 0), 0);
             for (auto& h : physical)
                 output.addEvent (juce::MidiMessage::noteOff (1, h.note), 0);
             playing = physical;
@@ -142,8 +153,8 @@ namespace dsp
                 startRunning (hostPlaying, startBeat, stepBeats, lateBeats, p.arpSwing);
         }
 
-        // Hold was switched off with no keys down: stop the held chord
-        if (! p.arpHold && physical.empty() && ! playing.empty())
+        // Hold was switched off with no keys down (and no pedal keeping them): stop the held chord
+        if (! p.arpHold && ! pedalDown && physical.empty() && ! playing.empty())
         {
             playing.clear();
             if (noteOn >= 0)
@@ -218,6 +229,13 @@ namespace dsp
                 stopAll (sample);
                 output.addEvent (m, sample);
             }
+            else if (m.isSustainPedalOn())
+                pedalDown = true; // keys let go of from now on stay in the pattern
+            else if (m.isSustainPedalOff())
+            {
+                pedalDown = false;
+                pedalUp (sample, p.arpHold);
+            }
             else
                 output.addEvent (m, sample);
         }
@@ -277,6 +295,16 @@ namespace dsp
             if (std::none_of (playing.begin(), playing.end(), [&] (const Held& h) { return h.note == note; }))
                 playing.push_back ({ note, velocity });
         }
+        else if (pedalDown)
+        {
+            // The pedal keeps the keys let go of: this one joins them
+            if (std::none_of (playing.begin(), playing.end(), [&] (const Held& h) { return h.note == note; }))
+                playing.push_back ({ note, velocity });
+            else
+                for (auto& h : playing)
+                    if (h.note == note)
+                        h.velocity = velocity;
+        }
         else
             playing = physical;
 
@@ -298,9 +326,25 @@ namespace dsp
     {
         if (! releasePhysical (note))
             return;
-        if (! hold)
+        if (! hold && ! pedalDown) // (with the pedal down, the key stays in the pattern)
             playing = physical;
 
+        if (playing.empty())
+        {
+            if (noteOn >= 0)
+                output.addEvent (juce::MidiMessage::noteOff (1, noteOn), sample);
+            noteOn = -1;
+            running = false;
+            currentNote.store (-1);
+        }
+    }
+
+    void Arpeggiator::pedalUp (int sample, bool hold)
+    {
+        // The pedal came up: the keys it was keeping go (Hold keeps its own chord)
+        if (hold)
+            return;
+        playing = physical;
         if (playing.empty())
         {
             if (noteOn >= 0)
@@ -359,18 +403,22 @@ namespace dsp
 
         buildPattern (p);
         int note = -1;
+        float velocity = 0.8f;
         if (! pattern.empty())
         {
+            size_t index;
             if (p.arpMode == 3) // Random, without the same note twice in a row
             {
-                auto index = (int) (random.next() % (uint32_t) pattern.size());
-                if (pattern.size() > 1 && index == lastRandom)
-                    index = (index + 1) % (int) pattern.size();
-                lastRandom = index;
-                note = pattern[(size_t) index];
+                auto pick = (int) (random.next() % (uint32_t) pattern.size());
+                if (pattern.size() > 1 && pick == lastRandom)
+                    pick = (pick + 1) % (int) pattern.size();
+                lastRandom = pick;
+                index = (size_t) pick;
             }
             else
-                note = pattern[(size_t) (patternIndex % (long) pattern.size())];
+                index = (size_t) (patternIndex % (long) pattern.size());
+            note = pattern[index].note;
+            velocity = pattern[index].velocity; // the velocity of the key this step came from
             ++patternIndex;
         }
 
@@ -382,11 +430,6 @@ namespace dsp
 
         if (note >= 0)
         {
-            float velocity = 0.8f;
-            for (auto& h : playing)
-                if (h.note % 12 == note % 12)
-                    velocity = h.velocity;
-
             output.addEvent (juce::MidiMessage::noteOn (1, note, juce::jlimit (0.05f, 1.0f, velocity)), sample);
             noteOn = note;
             lastStepClock = blockInternalBeat + sample * blockBeatsPerSample;

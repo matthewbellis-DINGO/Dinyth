@@ -73,7 +73,11 @@ public:
 
     // The preset's own level (dB), applied on top of your Volume so every preset is equally loud
     float getLevelDb() const { return levelDb.load(); }
-    void setLevelDb (float db) { levelDb.store (db); } // when a project reopens
+    void setLevelDb (float db) { levelDb.store (safeLevel (db)); } // when a project reopens
+    // A level from a file or a project that makes no sense (not a number, or far too loud or
+    // quiet) can't be trusted: not a number becomes the default, the rest is kept in range
+    static float safeLevel (float db);
+    static constexpr float minLevelDb = -30.0f, maxLevelDb = 24.0f;
 
     // Odd while a preset is being applied. The audio thread reads the settings only when it's even
     // and unchanged across its read, so it hears the old preset or the new one, never a mix.

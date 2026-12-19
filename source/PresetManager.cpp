@@ -1,5 +1,6 @@
 #include "PresetManager.h"
 #include "Params.h"
+#include "dsp/DspHelpers.h"
 
 PresetManager::PresetManager (juce::AudioProcessorValueTreeState& state) : apvts (state)
 {
@@ -66,6 +67,12 @@ float PresetManager::initLevelDb()
     return factoryPresets().front().levelDb;
 }
 
+float PresetManager::safeLevel (float db)
+{
+    // (checked bit by bit, so a fast-maths build can't optimise the test away)
+    return dsp::isFiniteBits (db) ? juce::jlimit (minLevelDb, maxLevelDb, db) : initLevelDb();
+}
+
 void PresetManager::applyAll (const std::vector<std::pair<juce::String, float>>& values, float newLevelDb)
 {
     // Each setting goes straight from its old value to its new one, once. (Going through the
@@ -87,7 +94,7 @@ void PresetManager::applyAll (const std::vector<std::pair<juce::String, float>>&
             if (onApplyStepForTests)
                 onApplyStepForTests();
         }
-    levelDb.store (newLevelDb);
+    levelDb.store (safeLevel (newLevelDb));
     applying.store (false);
     changeSequence.fetch_add (1, std::memory_order_acq_rel); // even again: take the new settings
 }

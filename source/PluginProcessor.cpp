@@ -25,7 +25,7 @@ struct PluginProcessor::RawParams
             return 0.0f;
         // A host could send nonsense (NaN, infinity): use the default instead
         const auto v = it->second.value->load();
-        return std::isfinite (v) ? v : it->second.fallback;
+        return dsp::isFiniteBits (v) ? v : it->second.fallback;
     }
     int getInt (const char* id) const { return juce::roundToInt (get (id)); }
     bool getBool (const char* id) const { return get (id) > 0.5f; }
@@ -40,17 +40,16 @@ struct PluginProcessor::RawParams
 };
 
 //==============================================================================
-// Measures sounds in the background (Random, and a sound switched to Poly/Mono or with the arp
-// switched on or off), so the screen never waits. It plays each sound through its own private
-// copy of Dinyth; the results are picked up on the screen's thread by its timer.
+// Measures Random sounds in the background, so the screen never waits. It plays each one
+// through its own private copy of Dinyth; the result is picked up on the screen's thread by its
+// timer. (Only Random: a preset's level never changes on its own, whatever you switch.)
 struct PluginProcessor::Measurer : juce::Thread, juce::Timer
 {
     struct Job
     {
-        bool random = false;          // a whole new sound (Random), or just a new level for this one
         PresetManager::Values values;
         juce::String name;
-        int soundVersion = 0;         // which sound it was for (a level is dropped if it changed)
+        int soundVersion = 0; // which sound was loaded when Random was pressed
         int serial = 0;
     };
 
@@ -74,7 +73,7 @@ struct PluginProcessor::Measurer : juce::Thread, juce::Timer
         {
             const juce::ScopedLock sl (lock);
             job.serial = ++serials;
-            (job.random ? latestRandom : latestLevel) = job.serial;
+            latest = job.serial;
             queue.push_back (std::move (job));
         }
         notify();
@@ -97,7 +96,7 @@ struct PluginProcessor::Measurer : juce::Thread, juce::Timer
     bool isLatest (const Job& job) const
     {
         const juce::ScopedLock sl (lock);
-        return job.serial == (job.random ? latestRandom : latestLevel);
+        return job.serial == latest;
     }
 
     void run() override
@@ -121,7 +120,7 @@ struct PluginProcessor::Measurer : juce::Thread, juce::Timer
                 wait (-1);
                 continue;
             }
-            const auto wanted = isLatest (job); // a newer request makes this one pointless
+            const auto wanted = isLatest (job); // a newer press makes this one pointless
             const auto level = wanted ? measureWith (*meter, job.values) : 0.0f;
             const juce::ScopedLock sl (lock);
             if (wanted)
@@ -137,25 +136,22 @@ struct PluginProcessor::Measurer : juce::Thread, juce::Timer
     juce::CriticalSection lock;
     std::vector<Job> queue;
     std::vector<std::pair<Job, float>> done;
-    int serials = 0, latestRandom = 0, latestLevel = 0;
+    int serials = 0, latest = 0;
     bool busy = false;
 };
 
 //==============================================================================
 PluginProcessor::PluginProcessor() : PluginProcessor (MeterTag {})
 {
-    isMeter = false;
-    // Random sounds, and sounds switched between Poly and Mono or with the arp switched on or
-    // off, get measured (in the background) so they keep the factory sounds' loudness
+    // Random sounds get measured (in the background) so they come out as loud as the factory
+    // sounds
     presets.requestRandom = [this] (const PresetManager::Values& values, const juce::String& name) {
         Measurer::Job job;
-        job.random = true;
         job.values = values;
         job.name = name;
+        job.soundVersion = presets.getCurrentVersion();
         measurer->request (std::move (job));
     };
-    for (auto* id : { Params::ID::voiceMode, Params::ID::arpOn })
-        apvts.addParameterListener (id, &shapeListener);
     measurer = std::make_unique<Measurer> (*this);
 }
 
@@ -170,32 +166,15 @@ PluginProcessor::PluginProcessor (MeterTag)
     keyboardState.addListener (&keyboardListener);
 }
 
-void PluginProcessor::ShapeListener::parameterChanged (const juce::String&, float)
-{
-    // (any thread: the host can automate these) Just a note; the measurer's timer picks it up
-    if (! owner.isMeter && ! owner.presets.isApplying())
-        owner.soundShapeChanged.store (true);
-}
-
 void PluginProcessor::applyMeasurements()
 {
     if (measurer == nullptr)
         return;
-    if (soundShapeChanged.exchange (false))
-    {
-        Measurer::Job job;
-        job.values = presets.currentValues();
-        job.soundVersion = presets.getCurrentVersion();
-        measurer->request (std::move (job));
-    }
     for (auto& [job, level] : measurer->takeFinished())
     {
-        if (! measurer->isLatest (job))
-            continue;
-        if (job.random)
+        // A newer press of Random wins, and so does a preset (or project) loaded since
+        if (measurer->isLatest (job) && job.soundVersion == presets.getCurrentVersion())
             presets.applyMeasured (job.values, level, job.name);
-        else if (job.soundVersion == presets.getCurrentVersion())
-            presets.setLevelDb (level); // the Volume glides to it
     }
 }
 
@@ -203,7 +182,7 @@ void PluginProcessor::finishMeasuringForTests()
 {
     const auto giveUp = juce::Time::getMillisecondCounterHiRes() + 30000.0;
     applyMeasurements();
-    while ((! measurer->isIdle() || soundShapeChanged.load()) && juce::Time::getMillisecondCounterHiRes() < giveUp)
+    while (! measurer->isIdle() && juce::Time::getMillisecondCounterHiRes() < giveUp)
     {
         juce::Thread::sleep (2);
         applyMeasurements();
@@ -276,9 +255,6 @@ float PluginProcessor::measureWith (PluginProcessor& meter, const PresetManager:
 PluginProcessor::~PluginProcessor()
 {
     measurer.reset(); // first: its thread and timer use the rest
-    if (! isMeter)
-        for (auto* id : { Params::ID::voiceMode, Params::ID::arpOn })
-            apvts.removeParameterListener (id, &shapeListener);
     keyboardState.removeListener (&keyboardListener);
 }
 
