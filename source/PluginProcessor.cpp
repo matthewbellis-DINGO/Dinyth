@@ -214,13 +214,13 @@ void PluginProcessor::finishMeasuringForTests()
 float PluginProcessor::measureWith (PluginProcessor& meter, const PresetManager::Values& values)
 {
     // Plays the test phrase through the private copy and works out the level that puts it at
-    // the factory sounds' loudness. At 32 kHz and only as long as the phrase. (Below 32 kHz the
-    // top octave would be missing.)
-    constexpr double rate = 32000.0;
+    // the factory sounds' loudness, at 48 kHz like the factory sounds were (a lower rate would
+    // miss the top octave, and with it some of a bright sound's peaks)
+    constexpr double rate = 48000.0;
     constexpr int block = 512;
     const auto startLevel = PresetManager::defaultLevelDb();
     meter.presets.applyForMeasuring (values, startLevel);
-    auto play = [&] (const std::vector<LevelMeter::Note>& notes, double seconds) {
+    auto play = [&] (const std::vector<LevelMeter::Note>& notes, double seconds, const std::vector<double>& silenceAt = {}) {
         meter.setPlayConfigDetails (0, 2, rate, block);
         meter.prepareToPlay (rate, block);
         const auto total = (int) (seconds * rate);
@@ -229,6 +229,12 @@ float PluginProcessor::measureWith (PluginProcessor& meter, const PresetManager:
         {
             const auto length = std::min (block, total - start);
             juce::MidiBuffer midi;
+            for (auto when : silenceAt)
+            {
+                const auto at = (int) (when * rate);
+                if (at >= start && at < start + length)
+                    midi.addEvent (juce::MidiMessage::allSoundOff (1), at - start);
+            }
             for (auto& n : notes)
             {
                 const auto on = (int) (n.start * rate), off = (int) ((n.start + n.length) * rate);
@@ -252,11 +258,14 @@ float PluginProcessor::measureWith (PluginProcessor& meter, const PresetManager:
         return startLevel; // silent (shouldn't happen): leave it alone
     auto level = startLevel + (float) (LevelMeter::targetDb - loudness);
 
-    // ...but never so loud that a full 8-note chord at full velocity needs the limiter
+    // ...but never so loud that a full 8-note chord at full velocity needs the limiter. Each
+    // note starts somewhere new in its wave, and how they line up changes the chord's peak, so
+    // the chord is played three times (each time starting differently) and the loudest counts.
     std::vector<LevelMeter::Note> chord;
-    for (int n = 0; n < 8; ++n)
-        chord.push_back ({ 0.0, 2.0, 48 + n * 3, 1.0f });
-    const auto loudestChord = play (chord, 2.5);
+    for (int take = 0; take < 3; ++take)
+        for (int n = 0; n < 8; ++n)
+            chord.push_back ({ take * 2.1, 2.0, 48 + n * 3, 1.0f });
+    const auto loudestChord = play (chord, 6.3, { 2.0, 4.1 });
     const auto peak = std::max (loudestChord.getMagnitude (0, 0, loudestChord.getNumSamples()),
                                 loudestChord.getMagnitude (1, 0, loudestChord.getNumSamples()));
     if (peak > 1.0e-6f)
@@ -527,7 +536,19 @@ void PluginProcessor::processBlock (juce::AudioBuffer<float>& buffer, juce::Midi
                 if (auto bars = position->getBarCount())
                     tempo.barCount = *bars;
                 else
-                    tempo.barCount = (long long) std::floor (tempo.barStartPpq / tempo.beatsPerBar + 0.5);
+                {
+                    // No bar number (VST3 never gives one): count the bars ourselves as they go
+                    // by. Only after a start or a jump do we have to guess from the position,
+                    // and the guess assumes the time signature never changed.
+                    const auto continuous = hostWasPlaying && tempo.isPlaying
+                                            && std::abs (tempo.ppqAtBlockStart - hostPpqEnd) < 0.01;
+                    if (! continuous)
+                        countedBars = (long long) std::floor (tempo.barStartPpq / tempo.beatsPerBar + 0.5);
+                    else if (tempo.barStartPpq > lastBarStartPpq + 1.0e-6)
+                        ++countedBars; // a new bar began
+                    lastBarStartPpq = tempo.barStartPpq;
+                    tempo.barCount = countedBars;
+                }
             }
         }
     // Dinyth's own clock, for when the song isn't playing. The arp, pump and synced LFO all

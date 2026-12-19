@@ -154,6 +154,8 @@ private:
     bool hostWasPlaying = false;
     bool resumingFromBypass = false;
     double hostPpqEnd = 0.0; // where the song had got to at the end of the last block it played
+    long long countedBars = 0;  // our own bar count, for hosts that don't give one
+    double lastBarStartPpq = 0.0;
     bool sleepAllowed = true;
     juce::AudioBuffer<float> work;
     juce::MidiBuffer pendingMidi; // notes that came in a block with no samples, played at the start of the next

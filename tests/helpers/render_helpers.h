@@ -6,6 +6,14 @@
 // Helpers that play notes into Dinyth and collect what comes out, block by block like a DAW.
 namespace render
 {
+    // CPU limits are set for the machine the reviews run on. Shared CI runners are slower and
+    // busier: CI sets DINYTH_CPU_ALLOWANCE (e.g. 1.5) to give them more room. Never above 1 here.
+    inline double cpuAllowance()
+    {
+        const auto v = juce::SystemStats::getEnvironmentVariable ("DINYTH_CPU_ALLOWANCE", "1").getDoubleValue();
+        return v >= 1.0 ? v : 1.0;
+    }
+
     inline constexpr double sampleRate = 48000.0;
     inline constexpr int blockSize = 512;
 

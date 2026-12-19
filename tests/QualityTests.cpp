@@ -934,7 +934,7 @@ TEST_CASE ("High notes stay clean at 44.1 kHz too", "[quality]")
             }
             const auto db = 10.0 * std::log10 (inharmonic / total);
             std::printf ("[quality] aliasing, C7 %s at %.1f kHz: %.1f dB\n", pulse ? "pulse" : "saw", rate / 1000.0, db);
-            CHECK (db < -50.0); // measured about -53 dB: a few dB worse would fail
+            CHECK (db < -60.0); // measured about -63 dB (4-sample corrections): a few dB worse would fail
         }
 }
 
@@ -963,7 +963,7 @@ TEST_CASE ("Light on the CPU, and no slow-down as sounds fade to silence", "[qua
             seconds = std::min (seconds, timeIt ([&] { renderAt (plugin, rate, 512, 5.0, chord); }));
         }
         std::printf ("[quality] CPU, heaviest patch at %.1f kHz: %.1f%% of one core here\n", rate / 1000.0, seconds / 5.0 * 100.0);
-        CHECK (seconds < 1.0); // 20% of one core on this slow machine, for the heaviest patch there is
+        CHECK (seconds < 1.0 * render::cpuAllowance()); // 20% of one core on this slow machine, for the heaviest patch there is
     }
 
     // A long reverb and delay tail fading away: tiny numbers mustn't slow it down
@@ -1000,7 +1000,7 @@ TEST_CASE ("Light on the CPU, and no slow-down as sounds fade to silence", "[qua
         PluginProcessor plugin;
         const auto seconds = timeIt ([&] { renderAt (plugin, 48000.0, 512, 10.0, {}); });
         std::printf ("[quality] CPU with no notes playing: %.2f%% of one core\n", seconds / 10.0 * 100.0);
-        CHECK (seconds < 0.2); // 2%
+        CHECK (seconds < 0.2 * render::cpuAllowance()); // 2%
     }
 }
 
@@ -1047,4 +1047,34 @@ TEST_CASE ("A stolen voice fades out, and the new note gets its own attack", "[q
         }
     }
     CHECK (std::abs (attackShape[1] - attackShape[0]) < 2.0);
+}
+
+TEST_CASE ("A note that has to steal a voice starts on time", "[quality][voices]")
+{
+    // 8 quiet notes held, then a loud 9th: it must start exactly when a note on a free voice
+    // would (the old note fades out on a spare voice, it doesn't make the new one wait)
+    double onset[2] {};
+    for (int steal = 0; steal < 2; ++steal)
+    {
+        PluginProcessor plugin;
+        set (plugin, { { Params::ID::ampVel, 1.0f }, { Params::ID::aAttack, 0.001f }, { Params::ID::vintage, 0.0f },
+                       { Params::ID::sawLevel, 0.0f }, { Params::ID::pulseLevel, 1.0f }, { Params::ID::cutoff, 18000.0f } });
+        std::vector<render::Note> notes;
+        for (int i = 0; i < (steal == 1 ? 8 : 7); ++i)
+            notes.push_back ({ 0.01 * i, 5.0, 40 + i, 0.05f });
+        notes.push_back ({ 3.0, 1.0, 72, 1.0f });
+        auto take = renderAt (plugin, 48000.0, 512, 3.5, notes);
+        float peak = 0.0f;
+        for (int i = take.at (3.0); i < take.at (3.3); ++i)
+            peak = std::max (peak, std::abs (take.l[(size_t) i]));
+        for (int i = take.at (2.99); i < take.at (3.3); ++i)
+            if (std::abs (take.l[(size_t) i]) > 0.3f * peak)
+            {
+                onset[steal] = i / take.rate;
+                break;
+            }
+    }
+    std::printf ("[quality] stolen note starts %.2f ms after a free one\n", (onset[1] - onset[0]) * 1000.0);
+    CHECK (onset[0] > 2.99);
+    CHECK (std::abs (onset[1] - onset[0]) < 0.0003);
 }

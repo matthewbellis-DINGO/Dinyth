@@ -52,7 +52,9 @@ ceiling 0.966). The oversampler and limiter delays are reported to the host as l
   pulseDuty, vibratoSemitones) so the DSP and the display agree.
 - `source/dsp/EngineParams.h`: a plain copy of all settings, read once per block
   (`PluginProcessor::readParams`), plus `TempoInfo` (bpm, ppq, playing).
-- `source/dsp/SynthParts.h`: DCO (saw/pulse/sub, one phase, PolyBLEP), the 4-pole TPT ladder
+- `source/dsp/SynthParts.h`: DCO (saw/pulse/sub, one phase; 4-sample B-spline BLEP corrections,
+  `polyBlep4`, falling back to the 2-sample PolyBLEP only in wild pitch sweeps; a wave turned
+  all the way down isn't worked out), the 4-pole TPT ladder
   with a soft clipper in the feedback, the Cytomic SVF (12 dB low/band/high), the analogue-style
   ADSR (attack aims for 1.3; restarting never drops to 0), the pitch decay envelope.
 - `source/dsp/SynthEngine.cpp`: voices, note handling (Poly steals the quietest released note,
@@ -70,9 +72,11 @@ ceiling 0.966). The oversampler and limiter delays are reported to the host as l
   user presets as XML in Documents\Dinyth\Presets (*.dinyth, version 2 stores `level`),
   next/previous, Random (picks a kind of sound first). Measuring happens in the background
   (`PluginProcessor::Measurer`: a thread with a private copy of Dinyth, `measureWith` plays
-  `LevelMeter::phrase()` at 32 kHz for the loudness and an 8-note full-velocity chord for the
-  headroom; its 20 Hz timer applies the result): Random arrives when it's measured (about
-  0.3 s), and switching Voice mode or the arp re-measures the level (not during preset loads or
+  `LevelMeter::phrase()` at 48 kHz for the loudness, and an 8-note full-velocity chord three
+  times (the notes' start points move its peak) for the headroom: the chord may peak at
+  `LevelMeter::chordPeakDb` (-1.5 dB) at most; its 20 Hz timer applies the result): Random
+  arrives when it's measured (under a second), and switching Voice mode or the arp re-measures
+  the level (not during preset loads or
   project reopens: `presets.applying`). Presets never touch the Volume knob: it's
   yours. The level is saved in projects as `presetLevel`. Loading, and reopening a project, is
   a seqlock (`changeSequence`): the audio thread hears the old sound or the new one, never a mix.
@@ -109,7 +113,7 @@ ceiling 0.966). The oversampler and limiter delays are reported to the host as l
   LFO and arp follow your first key). `QualityTests.cpp` ([quality]): tuning, a click score for
   ~50 note events and knob/switch moves, the fine click finder (`stepDb`: any step more than
   60 dB under the sound fails; a test proves it catches a -50 dB step), voice steals, stuck
-  notes, same sound at every sample rate and buffer size, aliasing (< -50 dB), CPU (best of 3,
+  notes, same sound at every sample rate and buffer size, aliasing (< -60 dB; about -63), CPU (best of 3,
   < 20% of a core here) and fading tails. `DINYTH_VERBOSE=1` prints per-preset numbers.
 - `ScreenshotTests.cpp` ([editor]): pages draw, two windows, closing the window with the Save
   box open (needs a screen: CI's sanitizer job runs the tests under Xvfb; skipped without one).
@@ -130,9 +134,11 @@ ceiling 0.966). The oversampler and limiter delays are reported to the host as l
 - Poly notes start their oscillator at a random point (like a Juno's free-running DCOs), so a
   chord struck at once doesn't stack its waves into one spike. Mono starts at the same point
   every time (punchy). Tests that time onsets use a square wave, which doesn't care.
-- Stealing a voice (all 8 busy): the old note fades over 3 ms, then the new one starts from
-  silence with its own attack, at that exact sample (`Voice::steal`, `renderVoices` splits the
-  chunk). The same key again just restarts its own voice.
+- Stealing a voice (all 8 busy): the old note fades over 3 ms on its own voice
+  (`fadeOutForSteal`) while the new one starts at once on one of 2 spare voices
+  (`voiceSlots` = 10, `maxVoices` = 8 sounding). Only if both spares are busy fading does the
+  new note wait for the fade (`Voice::steal`, `renderVoices` splits the chunk). The same key
+  again just restarts its own voice.
 - With the song stopped, Dinyth has its own clock (`TempoInfo::hasOwnClock`), shared by the
   arp, pump and synced LFO. It carries on from where the song stopped, and restarts (beat 1) on
   a key that starts the arp or the first key after silence, at that key's sample
@@ -164,7 +170,9 @@ ceiling 0.966). The oversampler and limiter delays are reported to the host as l
 - The audio thread never allocates (HostTests checks it). The LFO, pump and delay crossfade
   instead of jumping; All Sound Off is a 5 ms fade, not a cut.
 - Long times need double precision at 192 kHz: the LFO phase and the envelopes are doubles.
-  Bar-long LFO cycles follow the host's time signature and bar count.
+  Bar-long LFO cycles follow the host's time signature and bar count. VST3 hosts give no bar
+  count: Dinyth counts bars itself while the song plays (`countedBars`), and only guesses from
+  the position after a start or a jump.
 - Known gaps: the tape's wobble is a moving delay that isn't reported as latency, by choice
   (reporting it would delay everyone): on average about 1 ms at the default Wow, about 5 ms at
   full Wow (peaks near 9 ms), more with the Character macro. Coming back from a bypass empties
@@ -177,7 +185,8 @@ ceiling 0.966). The oversampler and limiter delays are reported to the host as l
 
 Factory presets are matched to -21.5 dB (loudest 300 ms of the test phrase, within 1 dB) by
 their hidden level, leaving room for 8-note full-velocity chords without the limiter. Random
-sounds are measured when made (within 1.5 dB). After
+sounds are measured when made: never louder than the target, a sound with big chord peaks may
+sit a little under it. After
 changing a preset's sound, run `DINYTH_VERBOSE=1 Builds/Tests "Every preset sits at the same
 loudness,A full 8-note chord*"`, move its level by (target - measured), check the chord test,
 and regenerate the reference CSV (REFERENCE CHANGE).

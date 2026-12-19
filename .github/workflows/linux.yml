@@ -64,12 +64,14 @@ jobs:
       - name: Show errors
         if: failure()
         run: |
+          set +e +o pipefail
           for f in configure.log build.log test.log; do
             [ -f "$f" ] || continue
-            grep -E "error|ERROR|FAILED" "$f" | head -40 | while IFS= read -r line; do
+            grep -E -A3 "error:|ERROR|FAILED|runtime error|AddressSanitizer|SUMMARY|test cases:" "$f" | head -60 | while IFS= read -r line; do
               echo "::error title=$f::$line"
             done
           done
+          exit 0
 
   sanitizers:
     if: github.event_name != 'pull_request' || github.event.pull_request.head.repo.full_name != github.event.pull_request.base.repo.full_name
@@ -122,9 +124,11 @@ jobs:
       - name: Show errors
         if: failure()
         run: |
+          set +e +o pipefail
           for f in configure.log build.log test.log; do
             [ -f "$f" ] || continue
-            grep -E "error|ERROR|FAILED|runtime error|AddressSanitizer|SUMMARY" "$f" | head -40 | while IFS= read -r line; do
+            grep -E -A3 "error:|ERROR|FAILED|runtime error|AddressSanitizer|SUMMARY|test cases:" "$f" | head -60 | while IFS= read -r line; do
               echo "::error title=$f::$line"
             done
           done
+          exit 0

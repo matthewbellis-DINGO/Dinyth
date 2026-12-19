@@ -98,6 +98,9 @@ jobs:
 
       - name: Test & Benchmarks
         working-directory: ${{ env.BUILD_DIR }}
+        # Shared runners are slower and busier than the machine the CPU limits are set on
+        env:
+          DINYTH_CPU_ALLOWANCE: 1.5
         run: ctest --verbose --output-on-failure 2>&1 | tee ../test.log
 
       - name: Read in .env from CMake # see GitHubENV.cmake

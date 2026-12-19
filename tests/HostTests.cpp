@@ -577,7 +577,7 @@ TEST_CASE ("Doing nothing costs next to nothing", "[host][cpu]")
     }
     const auto share = (juce::Time::getMillisecondCounterHiRes() - start) / 1000.0 / 20.0 * 100.0;
     std::printf ("[host] idle with every effect on: %.3f%% of one core\n", share);
-    CHECK (share < 0.1);
+    CHECK (share < 0.1 * render::cpuAllowance());
 
     // And it wakes up straight away for the next note
     midi.addEvent (juce::MidiMessage::noteOn (1, 60, 0.8f), 0);
@@ -1014,7 +1014,7 @@ TEST_CASE ("The on-screen keyboard plays without the audio thread waiting on the
     CHECK (! plugin.keyboardState.isNoteOn (1, 60));
 }
 
-TEST_CASE ("Dinyth goes to sleep soon after the last echo dies away", "[host][cpu]")
+TEST_CASE ("Dinyth goes to sleep soon after the last echo dies away", "[host][sleep]")
 {
     // A short echo and no feedback: once it's gone (and a second of quiet has passed), there's
     // nothing left to do. It must not keep working for the length of the longest possible delay.
@@ -1044,5 +1044,67 @@ TEST_CASE ("Dinyth goes to sleep soon after the last echo dies away", "[host][cp
         INFO (c.name << ": asleep at " << asleepAt << " s");
         CHECK (asleepAt > 0.0);
         CHECK (asleepAt < c.within);
+    }
+}
+
+TEST_CASE ("Bar-long LFO cycles stay right when the host gives no bar number (VST3)", "[host][tempo]")
+{
+    // JUCE's VST3 wrapper reports the time signature and where the bar started, but never which
+    // bar it is. 4 bars of 4/4, then 3/4: a "2 bars" square LFO must still be on in the even
+    // bars and off in the odd ones after the change.
+    struct Vst3PlayHead : juce::AudioPlayHead
+    {
+        double ppq = 0.0;
+        static double barStart (double beat) { return beat < 16.0 ? std::floor (beat / 4.0) * 4.0 : 16.0 + std::floor ((beat - 16.0) / 3.0) * 3.0; }
+        juce::Optional<PositionInfo> getPosition() const override
+        {
+            PositionInfo info;
+            info.setIsPlaying (true);
+            info.setBpm (120.0);
+            info.setPpqPosition (ppq);
+            info.setTimeSignature (juce::AudioPlayHead::TimeSignature { ppq < 16.0 ? 4 : 3, 4 });
+            info.setPpqPositionOfLastBarStart (barStart (ppq));
+            return info; // (no bar count)
+        }
+    };
+    PluginProcessor plugin;
+    for (auto [id, v] : std::vector<std::pair<const char*, float>> {
+             { Params::ID::lfoSync, 1.0f }, { Params::ID::lfoShape, 4.0f }, { Params::ID::lfoDivision, 1.0f },
+             { Params::ID::lfoAmp, 1.0f }, { Params::ID::cutoff, 18000.0f }, { Params::ID::filterEnv, 0.0f },
+             { Params::ID::vintage, 0.0f }, { Params::ID::aAttack, 0.001f } })
+        render::setParam (plugin, id, v);
+    Vst3PlayHead head;
+    plugin.setPlayHead (&head);
+    plugin.setPlayConfigDetails (0, 2, 48000.0, 480);
+    plugin.prepareToPlay (48000.0, 480);
+    const auto total = 48000 * 14; // 28 beats
+    std::vector<float> level ((size_t) total);
+    juce::AudioBuffer<float> buffer (2, 480);
+    for (int start = 0; start < total; start += 480)
+    {
+        buffer.clear();
+        juce::MidiBuffer midi;
+        if (start == 0)
+            midi.addEvent (juce::MidiMessage::noteOn (1, 96, 0.9f), 0);
+        head.ppq = start / 48000.0 * 2.0;
+        plugin.processBlock (buffer, midi);
+        for (int i = 0; i < 480; ++i)
+            level[(size_t) (start + i)] = std::abs (buffer.getSample (0, i));
+    }
+    auto loudness = [&] (double fromBeat, double toBeat) {
+        float most = 0.0f;
+        for (auto i = (int) (fromBeat * 24000.0); i < (int) (toBeat * 24000.0); ++i)
+            most = std::max (most, level[(size_t) i]);
+        return most;
+    };
+    for (int bar = 1; bar < 8; ++bar)
+    {
+        const auto start = bar < 4 ? bar * 4.0 : 16.0 + (bar - 4) * 3.0;
+        const auto length = bar < 4 ? 4.0 : 3.0;
+        INFO ("Bar " << bar);
+        if (bar % 2 == 0)
+            CHECK (loudness (start + 0.2, start + length - 0.2) > 0.05f);
+        else
+            CHECK (loudness (start + 0.2, start + length - 0.2) < 0.01f);
     }
 }

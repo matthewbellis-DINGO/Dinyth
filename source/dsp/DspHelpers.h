@@ -13,6 +13,42 @@ namespace dsp
 
     // PolyBLEP: smooths the two samples around a jump in a waveform, so the jump doesn't alias.
     // t is the phase (0 to 1), dt the phase step per sample.
+    // A smoother correction for a jump, spread over 2 samples each side: the integral of a
+    // cubic B-spline. Its leftovers above half the sample rate fall away far faster than the
+    // simple 2-sample one below (1/f^4 rather than 1/f^2), so high notes alias much less.
+    // t: how far through the cycle we are since the jump (0 to 1); dt: phase step per sample.
+    // Returns twice the leftover (a jump of 2, as in a saw or square), like polyBlep. Valid for
+    // dt up to 0.25 (each jump at least 4 samples apart).
+    inline float blepResidual4 (float x) // x: samples from the jump, -2 to 2; for a jump of 1
+    {
+        // The B-spline's integral, minus the hard step
+        if (x <= -2.0f || x >= 2.0f)
+            return 0.0f;
+        const auto a = std::abs (x);
+        float tail; // the integral from -2 to -a
+        if (a >= 1.0f)
+        {
+            const auto u = 2.0f - a;
+            tail = u * u * u * u * (1.0f / 24.0f);
+        }
+        else
+        {
+            const auto y = -a;
+            tail = (1.0f / 24.0f) + (1.0f / 6.0f) * (4.0f * y - 2.0f * y * y * y - 0.75f * y * y * y * y + 2.75f);
+        }
+        return x < 0.0f ? tail : -tail;
+    }
+
+    inline float polyBlep4 (float t, float dt)
+    {
+        const auto reach = 2.0f * dt;
+        if (t >= reach && t <= 1.0f - reach)
+            return 0.0f; // nowhere near a jump (most samples)
+        const auto perStep = 1.0f / dt;
+        // samples since the last jump, and to the next one (negative)
+        return 2.0f * (blepResidual4 (t * perStep) + blepResidual4 ((t - 1.0f) * perStep));
+    }
+
     inline float polyBlep (float t, float dt)
     {
         if (t < dt)

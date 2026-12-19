@@ -18,28 +18,43 @@ namespace dsp
         }
 
         // dt: phase step per sample (frequency / sample rate). duty: the pulse's high part (0.05 to 0.5).
-        void process (float dt, float duty, float& saw, float& pulse, float& sub)
+        // (wantPulse, wantSub: false skips working out a wave that's turned all the way down)
+        void process (float dt, float duty, float& saw, float& pulse, float& sub, bool wantPulse = true, bool wantSub = true)
         {
             dt = std::min (dt, 0.45f);
+            // The 4-sample correction while the jumps are far enough apart (always, for notes:
+            // it only gives way during a wild pitch sweep); the 2-sample one otherwise
+            auto blep = [] (float t, float step) { return step <= 0.25f ? polyBlep4 (t, step) : polyBlep (t, step); };
+            // (the pulse's two jumps can come closer than the saw's: a thin pulse at a high note)
+            const auto pulseStep = dt / std::max (std::min (duty, 1.0f - duty), 1.0e-3f) * 0.5f;
 
-            saw = 2.0f * phase - 1.0f - polyBlep (phase, dt);
+            saw = 2.0f * phase - 1.0f - blep (phase, dt);
 
-            auto p = phase < duty ? 1.0f : -1.0f;
-            p += polyBlep (phase, dt);
-            auto fallAt = phase - duty;
-            if (fallAt < 0.0f)
-                fallAt += 1.0f;
-            p -= polyBlep (fallAt, dt);
-            pulse = p - (2.0f * duty - 1.0f); // take out the offset a thin pulse has
+            pulse = 0.0f;
+            if (wantPulse)
+            {
+                auto fallAt = phase - duty;
+                if (fallAt < 0.0f)
+                    fallAt += 1.0f;
+                auto p = phase < duty ? 1.0f : -1.0f;
+                if (pulseStep <= 0.25f)
+                    p += polyBlep4 (phase, dt) - polyBlep4 (fallAt, dt);
+                else
+                    p += polyBlep (phase, dt) - polyBlep (fallAt, dt);
+                pulse = p - (2.0f * duty - 1.0f); // take out the offset a thin pulse has
+            }
 
             const auto halfDt = dt * 0.5f;
-            auto s = subPhase < 0.5f ? 1.0f : -1.0f;
-            s += polyBlep (subPhase, halfDt);
-            auto subFall = subPhase - 0.5f;
-            if (subFall < 0.0f)
-                subFall += 1.0f;
-            s -= polyBlep (subFall, halfDt);
-            sub = s;
+            sub = 0.0f;
+            if (wantSub)
+            {
+                auto s = subPhase < 0.5f ? 1.0f : -1.0f;
+                auto subFall = subPhase - 0.5f;
+                if (subFall < 0.0f)
+                    subFall += 1.0f;
+                s += blep (subPhase, halfDt) - blep (subFall, halfDt);
+                sub = s;
+            }
 
             phase += dt;
             if (phase >= 1.0f)
@@ -60,10 +75,11 @@ namespace dsp
         void reset() { s[0] = s[1] = s[2] = s[3] = 0.0f; }
 
         // g: tan(pi * cutoff / sampleRate). k: resonance, 0 to 4 (4 = self-oscillation). drive: 1 up.
-        float process (float x, float g, float k, float drive)
+        // makeup: 1 / sqrt (drive), worked out once for both sides.
+        float process (float x, float g, float k, float drive, float makeup)
         {
-            const auto G = g / (1.0f + g);
             const auto b = 1.0f / (1.0f + g);
+            const auto G = g * b;
             const auto G2 = G * G;
             const auto S = b * (G2 * G * s[0] + G2 * s[1] + G * s[2] + s[3]);
             const auto G4 = G2 * G2;
@@ -79,8 +95,9 @@ namespace dsp
                 state = y + v;
                 u = y;
             }
-            return u / std::sqrt (drive);
+            return u * makeup;
         }
+        float process (float x, float g, float k, float drive) { return process (x, g, k, drive, 1.0f / std::sqrt (drive)); }
     };
 
     // A 2-pole state-variable filter (Andrew Simper / Cytomic's design): low, band or high.
@@ -93,6 +110,10 @@ namespace dsp
         // All three outputs from one step: low, band and high. k = 1 / Q.
         void processAll (float x, float g, float k, float drive, float& low, float& band, float& high)
         {
+            processAll (x, g, k, drive, 1.0f / std::sqrt (drive), low, band, high);
+        }
+        void processAll (float x, float g, float k, float drive, float makeup, float& low, float& band, float& high)
+        {
             const auto v0 = softClip (x * drive * 0.7f) / 0.7f;
             const auto a1 = 1.0f / (1.0f + g * (g + k));
             const auto a2 = g * a1;
@@ -103,7 +124,6 @@ namespace dsp
             ic1 = 2.0f * v1 - ic1;
             ic2 = 2.0f * v2 - ic2;
 
-            const auto makeup = 1.0f / std::sqrt (drive);
             low = v2 * makeup;
             band = v1 * std::max (k, 0.25f) * 1.5f * makeup; // band: keep the peak level steady as Q changes
             high = (v0 - k * v1 - v2) * makeup;

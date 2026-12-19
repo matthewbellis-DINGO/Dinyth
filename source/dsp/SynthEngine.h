@@ -67,6 +67,10 @@ namespace dsp
         // `fadeSamples`, then the new one starts from silence with its own attack
         void steal (int note, float velocity, float glideFrom, int stack, int fadeSamples);
         bool isStealing() const { return stealLeft > 0; }
+        // Gives a sounding note a quick 3 ms fade to silence (its voice was needed: the new note
+        // starts at once on a spare voice)
+        void fadeOutForSteal (int fadeSamples);
+        bool isSounding() const { return isActive() && ! (stealLeft > 0 && pendingNote < 0); }
         int stealSamplesLeft() const { return stealLeft; }
         void startStolenNote(); // the fade has finished
 
@@ -127,7 +131,8 @@ namespace dsp
     class SynthEngine
     {
     public:
-        static constexpr int maxVoices = 8;
+        static constexpr int maxVoices = 8;  // notes sounding at once
+        static constexpr int voiceSlots = 10; // + 2 spare, where a stolen note fades out
         // The voices run at about 176-192 kHz whatever the host's rate: 4x at 44.1 and 48 kHz,
         // 2x at 88.2 and 96 kHz, 1x above that (worked out in prepare)
         int osOrder = 2, osFactor = 4;
@@ -163,7 +168,7 @@ namespace dsp
         float osRate = 96000.0f;
         int maxBlock = 512;
 
-        Voice voices[maxVoices];
+        Voice voices[voiceSlots];
         uint64_t noteCounter = 0;
         std::vector<int> heldNotes;      // keys down, oldest first (mono and legato)
         std::vector<float> heldVelocities;

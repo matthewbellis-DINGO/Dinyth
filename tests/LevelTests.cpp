@@ -249,6 +249,7 @@ TEST_CASE ("Random sounds come out about as loud as the factory sounds", "[level
     // Random measures each new sound and gives it a level, like the factory sounds have, so
     // pressing it never lands on something far too quiet or too loud
     double lowest = 200.0, highest = -200.0, slowest = 0.0;
+    int nearTarget = 0;
     for (int i = 0; i < 24; ++i)
     {
         PluginProcessor plugin;
@@ -261,8 +262,9 @@ TEST_CASE ("Random sounds come out about as loud as the factory sounds", "[level
         const auto loudness = loudest300ms (r.audio, render::sampleRate);
         lowest = std::min (lowest, loudness);
         highest = std::max (highest, loudness);
-        // An 8-note chord at full velocity: never limited. A sound may sit below the target only
-        // because that chord would otherwise be too loud (then it peaks right at the cap).
+        // An 8-note chord at full velocity: never limited. So a sound with big peaks can sit a
+        // little below the target (how much changes from chord to chord: it depends on how the
+        // notes' waves line up). Never louder than the target, never far below it.
         std::vector<render::Note> chord;
         for (int n = 0; n < 8; ++n)
             chord.push_back ({ 0.0, 2.0, 48 + n * 3, 1.0f });
@@ -272,8 +274,11 @@ TEST_CASE ("Random sounds come out about as loud as the factory sounds", "[level
         const auto chordPeak = peakDb (c.audio);
         INFO (name << ": " << loudness << " dB; its 8-note chord peaks at " << chordPeak << " dB, limited by " << squash << " dB");
         CHECK (squash < 0.5f);
-        CHECK ((std::abs (loudness - targetLoudness) <= 1.5 || (loudness < targetLoudness && chordPeak > LevelMeter::chordPeakDb - 1.5)));
+        CHECK (loudness < targetLoudness + 1.5);
+        CHECK (loudness > targetLoudness - 6.0);
+        nearTarget += std::abs (loudness - targetLoudness) <= 1.5 ? 1 : 0;
     }
+    CHECK (nearTarget >= 18); // most of them right at it
     std::printf ("[levels] 24 Random sounds: from %.1f to %.1f dB (target %.1f); the slowest press held the screen %.1f ms\n",
                  lowest, highest, targetLoudness, slowest);
     CHECK (slowest < 20.0); // the screen (and the host's screen) never waits for the measuring

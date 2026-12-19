@@ -93,9 +93,29 @@ namespace dsp
         sustained = false;
     }
 
+    void Voice::fadeOutForSteal (int fadeSamples)
+    {
+        if (! isActive())
+            return;
+        if (stealLeft <= 0)
+        {
+            stealLength = std::max (1, fadeSamples);
+            stealLeft = stealLength;
+        }
+        pendingNote = -1; // nothing comes after the fade
+        note = -1;
+        keyDown = false;
+        sustained = false;
+    }
+
     void Voice::startStolenNote()
     {
         stealLeft = 0;
+        if (pendingNote < 0) // it was only fading out
+        {
+            kill();
+            return;
+        }
         const auto wasKeyDown = keyDown, wasSustained = sustained;
         kill(); // silent now: the new note starts from nothing, like on a free voice
         start (pendingNote, pendingVelocity, pendingGlide, true, true, pendingStack, true);
@@ -229,6 +249,8 @@ namespace dsp
 
         const auto curveTarget = std::pow (velocity, 1.3f);
         const auto noiseOn = c.noiseLevel.start > 0.0f || c.noiseLevel.end (numSamples) > 0.0f;
+        const auto pulseOn = c.pulseLevel.start > 0.0f || c.pulseLevel.end (numSamples) > 0.0f;
+        const auto subOn = c.subLevel.start > 0.0f || c.subLevel.end (numSamples) > 0.0f;
         const auto maxCutoff = std::min (20000.0f, 0.42f * c.sampleRate);
         const auto invRate = 1.0f / c.sampleRate;
 
@@ -266,7 +288,7 @@ namespace dsp
             for (int s = 0; s < copies; ++s)
             {
                 float saw, pulse, sub;
-                osc[s].process (dt * copyRatio[s], duty, saw, pulse, sub);
+                osc[s].process (dt * copyRatio[s], duty, saw, pulse, sub, pulseOn, subOn && s == 0);
                 copyGainLeft[s] += (targetLeft[s] - copyGainLeft[s]) * c.copyGainCoef;
                 copyGainRight[s] += (targetRight[s] - copyGainRight[s]) * c.copyGainCoef;
                 const auto tone = saw * sawLevel + pulse * pulseLevel;
@@ -288,15 +310,16 @@ namespace dsp
             const auto ladderK = c.ladderK.at (i), svfK = c.svfK.at (i), drive = c.drive.at (i);
             const auto hz = juce::jlimit (16.0f, maxCutoff, std::exp2 (cutoffOct));
             const auto g = fastTan (pi * hz * invRate);
+            const auto makeup = 1.0f / std::sqrt (drive); // the drive's level back down, for both sides
 
             // One filter step for one side; while switching type, both types run and crossfade
             auto filterSide = [&] (int side, float x) {
                 const auto fading = modeFade < 1.0f;
                 float ladderOut = 0.0f, lowOut = 0.0f, bandOut = 0.0f, highOut = 0.0f;
                 if (filterMode == 0 || (fading && fadeFromMode == 0))
-                    ladderOut = ladder[side].process (x, g, ladderK, drive);
+                    ladderOut = ladder[side].process (x, g, ladderK, drive, makeup);
                 if (filterMode != 0 || (fading && fadeFromMode != 0))
-                    svf[side].processAll (x, g, svfK, drive, lowOut, bandOut, highOut);
+                    svf[side].processAll (x, g, svfK, drive, makeup, lowOut, bandOut, highOut);
                 auto pick = [&] (int mode) { return mode == 0 ? ladderOut : mode == 1 ? lowOut : mode == 2 ? bandOut : highOut; };
                 const auto now = pick (filterMode);
                 if (! fading)
@@ -359,7 +382,7 @@ namespace dsp
         lfoBuffer.assign ((size_t) chunkSize, 0.0f);
         pitchModBuffer.assign ((size_t) chunkSize, 0.0f);
 
-        for (int i = 0; i < maxVoices; ++i)
+        for (int i = 0; i < voiceSlots; ++i)
             voices[i].prepare (i);
         heldNotes.reserve (128);
         heldVelocities.reserve (128);
@@ -408,7 +431,7 @@ namespace dsp
     {
         int count = 0;
         for (auto& v : voices)
-            if (v.isActive())
+            if (v.isSounding())
                 ++count;
         return count;
     }
@@ -570,10 +593,12 @@ namespace dsp
                 int from = 0;
                 if (voice.isStealing() && voice.stealSamplesLeft() <= length)
                 {
-                    // The stolen note fades out, then the new one starts at that very sample
+                    // The stolen note fades out, then the new one (if it waited) starts at that very sample
                     from = voice.stealSamplesLeft();
                     voice.render (osLeft + pos, osRight + pos, from, chunk);
                     voice.startStolenNote();
+                    if (! voice.isActive())
+                        continue;
                 }
                 if (from < length)
                     voice.render (osLeft + pos, osRight + pos, length, chunk, from);
@@ -822,21 +847,36 @@ namespace dsp
             // the first note-off doesn't cut a note that's still being held
             const auto holds = voice != nullptr && voice->keyDown ? voice->keyCount + 1 : 1;
             if (voice == nullptr)
-                for (auto& v : voices)
-                    if (! v.isActive())
-                    {
-                        voice = &v;
-                        break;
-                    }
-            if (voice == nullptr) // all busy: take the quietest released note, or else the oldest
             {
+                int sounding = 0;
+                Voice* free = nullptr;
                 for (auto& v : voices)
-                    if (v.isReleasing() && (voice == nullptr || v.level() < voice->level()))
-                        voice = &v;
-                if (voice == nullptr)
+                {
+                    sounding += v.isSounding() ? 1 : 0;
+                    if (free == nullptr && ! v.isActive())
+                        free = &v;
+                }
+                if (sounding < maxVoices && free != nullptr)
+                    voice = free;
+                else
+                {
+                    // All 8 busy: take the quietest released note, or else the oldest
+                    Voice* victim = nullptr;
                     for (auto& v : voices)
-                        if (voice == nullptr || v.startedAt < voice->startedAt)
-                            voice = &v;
+                        if (v.isSounding() && v.isReleasing() && (victim == nullptr || v.level() < victim->level()))
+                            victim = &v;
+                    if (victim == nullptr)
+                        for (auto& v : voices)
+                            if (v.isSounding() && (victim == nullptr || v.startedAt < victim->startedAt))
+                                victim = &v;
+                    if (free != nullptr && victim != nullptr)
+                    {
+                        victim->fadeOutForSteal (stealFadeSamples); // it fades on its own voice...
+                        voice = free;                               // ...and the new note starts now
+                    }
+                    else
+                        voice = victim != nullptr ? victim : &voices[0]; // (no spare left: it waits for the fade)
+                }
             }
 
             const auto glideFrom = glideOn && lastPitch >= 0.0f ? lastPitch : -1.0f;
@@ -866,7 +906,7 @@ namespace dsp
             heldCounts.push_back (holds);
 
             auto& voice = voices[0];
-            for (int i = 1; i < maxVoices; ++i)
+            for (int i = 1; i < voiceSlots; ++i)
                 if (voices[i].isActive())
                     voices[i].release();
 

@@ -8,7 +8,7 @@
 namespace LevelMeter
 {
     constexpr double targetDb = -21.5; // where every preset sits
-    constexpr float chordPeakDb = -1.0f; // the most an 8-note chord at full velocity may peak (the limiter starts at -0.3)
+    constexpr float chordPeakDb = -1.5f; // the most an 8-note chord at full velocity may peak (the limiter starts at -0.3)
 
     struct Note
     {
