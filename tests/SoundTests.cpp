@@ -168,6 +168,7 @@ TEST_CASE ("Random sounds are always safe", "[sound][presets]")
     {
         PluginProcessor plugin;
         plugin.presets.randomise();
+        plugin.finishMeasuringForTests();
         plugin.takeLimiterReductionDb();
         auto result = render::play (plugin, render::phrase(), 4.0);
         INFO ("Random sound " << i << ": " << plugin.presets.getCurrentName());

@@ -1,0 +1,83 @@
+oscOctave,Osc Octave,0.0000,4.0000,1.00000,2.0000,-2|-1|0|+1|+2
+oscTune,Osc Tune,-12.0000,12.0000,1.00000,0.0000
+sawLevel,Saw Level,0.0000,1.0000,1.00000,1.0000
+pulseLevel,Pulse Level,0.0000,1.0000,1.00000,0.0000
+pulseWidth,Pulse Width,0.0000,1.0000,1.00000,0.0000
+pwmDepth,PWM Depth,0.0000,1.0000,1.00000,0.0000
+subLevel,Sub Level,0.0000,1.0000,1.00000,0.0000
+noiseLevel,Noise Level,0.0000,1.0000,1.00000,0.0000
+uniVoices,Stack Voices,0.0000,3.0000,1.00000,0.0000,1|2|3|4
+uniDetune,Stack Detune,0.0000,1.0000,1.00000,0.3000
+uniWidth,Stack Spread,0.0000,1.0000,1.00000,0.7000
+vintage,Vintage,0.0000,1.0000,1.00000,0.2500
+hpfCutoff,HPF,0.0000,1.0000,1.00000,0.0000
+filterMode,Filter Type,0.0000,3.0000,1.00000,0.0000,24 dB Low|12 dB Low|Band|High
+cutoff,Cutoff,20.0000,20000.0000,0.22990,7000.0000
+resonance,Resonance,0.0000,1.0000,1.00000,0.1000
+filterEnv,Filter Env Amount,-1.0000,1.0000,1.00000,0.2500
+keyTrack,Key Track,0.0000,1.0000,1.00000,0.5000
+filterVel,Filter Velocity,0.0000,1.0000,1.00000,0.2000
+filterDrive,Filter Drive,0.0000,1.0000,1.00000,0.2000
+fAttack,Filter Attack,0.0010,10.0000,0.21518,0.0050
+fDecay,Filter Decay,0.0050,15.0000,0.23599,0.6000
+fSustain,Filter Sustain,0.0000,1.0000,1.00000,0.4000
+fRelease,Filter Release,0.0050,15.0000,0.23599,0.4000
+aAttack,Amp Attack,0.0010,10.0000,0.21518,0.0030
+aDecay,Amp Decay,0.0050,15.0000,0.23599,0.5000
+aSustain,Amp Sustain,0.0000,1.0000,1.00000,1.0000
+aRelease,Amp Release,0.0050,15.0000,0.23599,0.3000
+ampVel,Amp Velocity,0.0000,1.0000,1.00000,0.5000
+pEnvAmount,Pitch Env Amount,-24.0000,24.0000,0.94215,0.0000
+pEnvDecay,Pitch Env Decay,0.0050,2.0000,0.26439,0.1500
+lfoShape,LFO Shape,0.0000,6.0000,1.00000,0.0000,Triangle|Sine|Saw Down|Saw Up|Square|Random Steps|Random Smooth
+lfoSync,LFO Sync,0.0000,1.0000,1.00000,0.0000
+lfoRate,LFO Rate,0.0500,30.0000,0.29906,4.0000
+lfoDivision,LFO Rate (Sync),0.0000,12.0000,1.00000,8.0000,4 bars|2 bars|1 bar|1/2|1/4.|1/4|1/4T|1/8.|1/8|1/8T|1/16|1/16T|1/32
+lfoDelay,LFO Delay,0.0000,5.0000,0.43068,0.0000
+lfoRetrig,LFO Retrigger,0.0000,1.0000,1.00000,0.0000
+lfoPitch,LFO Vibrato,0.0000,1.0000,1.00000,0.0000
+lfoFilter,LFO Filter,0.0000,1.0000,1.00000,0.0000
+lfoAmp,LFO Tremolo,0.0000,1.0000,1.00000,0.0000
+voiceMode,Voice Mode,0.0000,2.0000,1.00000,0.0000,Poly|Mono|Legato
+glide,Glide,0.0000,1.0000,1.00000,0.0000
+bendRange,Bend Range,0.0000,5.0000,1.00000,1.0000,1|2|3|5|7|12
+modWheelVib,Mod Wheel Vibrato,0.0000,1.0000,1.00000,0.5000
+arpOn,Arp On,0.0000,1.0000,1.00000,0.0000
+arpMode,Arp Mode,0.0000,4.0000,1.00000,0.0000,Up|Down|Up-Down|Random|As Played
+arpRate,Arp Rate,0.0000,5.0000,1.00000,3.0000,1/4|1/8|1/8T|1/16|1/16T|1/32
+arpOctaves,Arp Octaves,0.0000,2.0000,1.00000,0.0000,1|2|3
+arpGate,Arp Gate,0.0500,1.0000,1.00000,0.6000
+arpSwing,Arp Swing,0.0000,1.0000,1.00000,0.0000
+arpHold,Arp Hold,0.0000,1.0000,1.00000,0.0000
+driveOn,Drive On,0.0000,1.0000,1.00000,0.0000
+driveAmount,Drive Amount,0.0000,1.0000,1.00000,0.3000
+driveTone,Drive Tone,0.0000,1.0000,1.00000,0.5000
+chorusMode,Chorus,0.0000,3.0000,1.00000,0.0000,Off|I|II|I + II
+phaserOn,Phaser On,0.0000,1.0000,1.00000,0.0000
+phaserRate,Phaser Rate,0.0300,5.0000,0.29390,0.3000
+phaserDepth,Phaser Depth,0.0000,1.0000,1.00000,0.7000
+phaserFeedback,Phaser Feedback,0.0000,0.9500,1.00000,0.4000
+phaserMix,Phaser Mix,0.0000,1.0000,1.00000,0.5000
+tapeOn,Tape On,0.0000,1.0000,1.00000,0.0000
+tapeWow,Tape Wow,0.0000,1.0000,1.00000,0.3000
+tapeFlutter,Tape Flutter,0.0000,1.0000,1.00000,0.2000
+tapeAge,Tape Age,0.0000,1.0000,1.00000,0.3000
+delayOn,Delay On,0.0000,1.0000,1.00000,0.0000
+delayTime,Delay Time,0.0000,7.0000,1.00000,3.0000,1/16|1/8T|1/8|1/8.|1/4T|1/4|1/4.|1/2
+delayFeedback,Delay Feedback,0.0000,0.9500,1.00000,0.3500
+delayTone,Delay Tone,0.0000,1.0000,1.00000,0.5000
+delayMix,Delay Mix,0.0000,1.0000,1.00000,0.2500
+delayPingPong,Delay Ping-Pong,0.0000,1.0000,1.00000,1.0000
+reverbOn,Reverb On,0.0000,1.0000,1.00000,0.0000
+reverbSize,Reverb Size,0.0000,1.0000,1.00000,0.6000
+reverbTone,Reverb Tone,0.0000,1.0000,1.00000,0.5000
+reverbPreDelay,Reverb Pre-Delay,0.0000,200.0000,1.00000,20.0000
+reverbMix,Reverb Mix,0.0000,1.0000,1.00000,0.3000
+pumpOn,Pump On,0.0000,1.0000,1.00000,0.0000
+pumpAmount,Pump Amount,0.0000,1.0000,1.00000,0.5000
+pumpRate,Pump Rate,0.0000,2.0000,1.00000,1.0000,1/2|1/4|1/8
+macroTone,Macro Tone,-1.0000,1.0000,1.00000,0.0000
+macroMotion,Macro Motion,0.0000,1.0000,1.00000,0.0000
+macroSpace,Macro Space,0.0000,1.0000,1.00000,0.0000
+macroCharacter,Macro Character,0.0000,1.0000,1.00000,0.0000
+masterVolume,Volume,-30.0000,12.0000,1.87148,0.0000

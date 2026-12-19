@@ -73,8 +73,9 @@ public:
     // The most the safety limiter had to turn the sound down since the last call (dB)
     float takeLimiterReductionDb() { return limiterReductionDb.exchange (0.0f); }
 
-    // The level that makes a sound as loud as the factory sounds (used by Random)
-    static float measureLevel (const PresetManager::Values& values);
+    // Waits until every sound being measured in the background has arrived (tests only: the
+    // plugin picks them up on the screen's timer)
+    void finishMeasuringForTests();
 
     // Fills `p` from the settings (public so the tests can use it)
     void readParams (EngineParams& p) const;
@@ -85,6 +86,22 @@ public:
     bool isSleepingForTests() const { return sleeping; }
 
 private:
+    // A private copy of Dinyth that only measures sounds (no measurer of its own)
+    struct MeterTag {};
+    explicit PluginProcessor (MeterTag);
+    struct Measurer;
+    static float measureWith (PluginProcessor& meter, const PresetManager::Values& values);
+    void applyMeasurements(); // on the screen's thread
+    struct ShapeListener : juce::AudioProcessorValueTreeState::Listener
+    {
+        explicit ShapeListener (PluginProcessor& p) : owner (p) {}
+        void parameterChanged (const juce::String&, float) override;
+        PluginProcessor& owner;
+    };
+    ShapeListener shapeListener { *this };
+    std::atomic<bool> soundShapeChanged { false };
+    bool isMeter = true;
+
     struct KeyEvent
     {
         int note = 0;
@@ -152,4 +169,6 @@ private:
     std::atomic<int> editorWidth { 1100 }, editorHeight { 720 };
 
     JUCE_DECLARE_NON_COPYABLE_WITH_LEAK_DETECTOR (PluginProcessor)
+
+    std::unique_ptr<Measurer> measurer; // last, so it goes first
 };

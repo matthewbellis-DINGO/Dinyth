@@ -57,6 +57,37 @@ namespace Params
             return juce::String (v);
         }
 
+        // What a value typed into the host means (the opposite of formatValue)
+        float parseValue (const juce::String& text, Unit unit)
+        {
+            auto v = text.retainCharacters ("0123456789.-+").getFloatValue();
+            const auto off = text.trim().equalsIgnoreCase ("off");
+            switch (unit)
+            {
+                case Unit::percent:
+                case Unit::bipolar: return v / 100.0f;
+                case Unit::seconds: return text.containsIgnoreCase ("ms") ? v / 1000.0f : v;
+                case Unit::hertz: return text.containsIgnoreCase ("k") ? v * 1000.0f : v;
+                case Unit::semitones:
+                case Unit::decibels:
+                case Unit::milliseconds: return v;
+                case Unit::hpf: // shown in Hz, stored as 0 to 1 (20 Hz to 1 kHz)
+                    if (off || v <= 0.0f)
+                        return 0.0f;
+                    return juce::jlimit (0.005f, 1.0f, std::log (v / 20.0f) / std::log (50.0f));
+                case Unit::glide: // shown in ms or s, stored as 0 to 1 (cubed, up to 2 s)
+                {
+                    if (off || v <= 0.0f)
+                        return 0.0f;
+                    const auto secs = text.containsIgnoreCase ("ms") ? v / 1000.0f : v;
+                    return juce::jlimit (0.0f, 1.0f, std::cbrt (secs / 2.0f));
+                }
+                case Unit::duty: // shown as the pulse's duty in %, stored as 0 (50%) to 1 (5%)
+                    return juce::jlimit (0.0f, 1.0f, (0.5f - v / 100.0f) / 0.45f);
+            }
+            return v;
+        }
+
         // A float setting. centre (optional) is the value that sits in the middle of the knob.
         void addFloat (Layout& layout, const char* id, const char* name, float min, float max, float def,
                        Unit unit, float centre = -1.0f)
@@ -67,16 +98,7 @@ namespace Params
 
             auto attributes = juce::AudioParameterFloatAttributes()
                                   .withStringFromValueFunction ([unit] (float v, int) { return formatValue (v, unit); })
-                                  .withValueFromStringFunction ([unit] (const juce::String& text) {
-                                      auto v = text.retainCharacters ("0123456789.-+").getFloatValue();
-                                      if (unit == Unit::percent || unit == Unit::bipolar)
-                                          v /= 100.0f;
-                                      if (unit == Unit::seconds && text.containsIgnoreCase ("ms"))
-                                          v /= 1000.0f;
-                                      if (unit == Unit::hertz && text.containsIgnoreCase ("k"))
-                                          v *= 1000.0f;
-                                      return v;
-                                  });
+                                  .withValueFromStringFunction ([unit] (const juce::String& text) { return parseValue (text, unit); });
 
             layout.add (std::make_unique<Float> (juce::ParameterID { id, 1 }, name, range, def, attributes));
         }

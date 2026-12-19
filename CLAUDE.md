@@ -68,9 +68,12 @@ ceiling 0.966). The oversampler and limiter delays are reported to the host as l
 - `source/PresetManager.*`, `source/FactoryPresets.cpp`: factory sounds (only the values that
   differ from Init; the last number of each is its hidden level in dB, for loudness matching),
   user presets as XML in Documents\Dinyth\Presets (*.dinyth, version 2 stores `level`),
-  next/previous, Random (picks a kind of sound first, then measures it: `PluginProcessor::
-  measureLevel` plays `LevelMeter::phrase()` through a private copy at 32 kHz, about 0.3 s here,
-  and gives it a level like the factory sounds). Presets never touch the Volume knob: it's
+  next/previous, Random (picks a kind of sound first). Measuring happens in the background
+  (`PluginProcessor::Measurer`: a thread with a private copy of Dinyth, `measureWith` plays
+  `LevelMeter::phrase()` at 32 kHz for the loudness and an 8-note full-velocity chord for the
+  headroom; its 20 Hz timer applies the result): Random arrives when it's measured (about
+  0.3 s), and switching Voice mode or the arp re-measures the level (not during preset loads or
+  project reopens: `presets.applying`). Presets never touch the Volume knob: it's
   yours. The level is saved in projects as `presetLevel`. Loading, and reopening a project, is
   a seqlock (`changeSequence`): the audio thread hears the old sound or the new one, never a mix.
   Presets are told apart by what they are (factory index or file), not by name: a sound of yours
@@ -110,8 +113,11 @@ ceiling 0.966). The oversampler and limiter delays are reported to the host as l
   < 20% of a core here) and fading tails. `DINYTH_VERBOSE=1` prints per-preset numbers.
 - `ScreenshotTests.cpp` ([editor]): pages draw, two windows, closing the window with the Save
   box open (needs a screen: CI's sanitizer job runs the tests under Xvfb; skipped without one).
-- CI: `build_and_test.yml` (Windows: build, tests, pluginval 10, installer) and
-  `sanitizers.yml` (Linux, ASan + UBSan, every test but CPU timing, under Xvfb).
+- `StateTests.cpp` also checks every setting typed as text reads back the same, and
+  `tests/reference/parameters.csv`: IDs, names, ranges, defaults and choices may only be
+  added at the end (`DINYTH_UPDATE_PARAMETERS=1` adds new ones).
+- CI: `build_and_test.yml` (Windows: build, tests, pluginval 10, installer) and `linux.yml`
+  (GCC Release with the malloc counter, and ASan + UBSan; every test but CPU timing, under Xvfb).
 
 ## Rules that keep it clean (learned the hard way, Dec 2026)
 
@@ -132,9 +138,12 @@ ceiling 0.966). The oversampler and limiter delays are reported to the host as l
   a key that starts the arp or the first key after silence, at that key's sample
   (`restartSample`), so it doesn't depend on the buffer size. LFO glides: song jumps 8 ms, a
   new shape 30 ms, a new division 80 ms.
-- Sleeping (nothing playing for 1 s) only once the delay and reverb are empty (fed silence for
-  their whole length); while asleep the effects' sweeps and the pump keep moving (`fx.skip`), so
-  waking sounds exactly the same (a test compares with and without sleep).
+- Sleeping (nothing playing for 1 s) only once the delay and reverb are empty (the delay: fed
+  silence for as far back as its echoes reach; anything older is then treated as silence too);
+  while asleep the effects' sweeps and the pump keep moving (`fx.skip`), so waking sounds
+  exactly the same (a test compares with and without sleep).
+- MIDI longer than 3 bytes (SysEx) is dropped on the way in: reading it as a MidiMessage
+  would allocate.
 - Bypass: silence; coming back, voices stop at once (the output was silent), the arp lets go and
   the effects forget their tails.
 - Bad numbers: settings from the host are checked (NaN becomes the default), a voice that goes
@@ -156,9 +165,10 @@ ceiling 0.966). The oversampler and limiter delays are reported to the host as l
   instead of jumping; All Sound Off is a 5 ms fade, not a cut.
 - Long times need double precision at 192 kHz: the LFO phase and the envelopes are doubles.
   Bar-long LFO cycles follow the host's time signature and bar count.
-- Known gaps: the tape's wobble is a moving delay (0.25 ms plus about 1 ms at the default Wow,
-  up to 5 ms at full Wow) that isn't reported as latency, by choice: reporting it would delay
-  everyone. While asleep the engine's free LFO and the Vintage wander stand still (nothing is
+- Known gaps: the tape's wobble is a moving delay that isn't reported as latency, by choice
+  (reporting it would delay everyone): on average about 1 ms at the default Wow, about 5 ms at
+  full Wow (peaks near 9 ms), more with the Character macro. Coming back from a bypass empties
+  the reverb tank in one go (about 50k samples at 48 kHz, well under a millisecond). While asleep the engine's free LFO and the Vintage wander stand still (nothing is
   playing, so you can't hear it; the sleep null test turns Vintage off for that reason). The
   worst knob move in the fine click finder is the attack time cut short mid-attack (-61.6 dB,
   limit -60): that one is how envelopes behave.

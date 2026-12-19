@@ -43,13 +43,20 @@ public:
     void next();
     void previous();
 
-    // Makes a brand-new random sound that still makes musical sense, at the same loudness as
-    // the factory sounds (measureLevel, set by the plugin, plays it quietly to find its level)
+    // Makes a brand-new random sound that still makes musical sense. The plugin measures it in
+    // the background (requestRandom) and it arrives a moment later through applyMeasured, at
+    // the same loudness as the factory sounds. Without requestRandom it arrives at once.
     void randomise();
     using Values = std::vector<std::pair<juce::String, float>>;
-    std::function<float (const Values&)> measureLevel;
+    std::function<void (const Values&, const juce::String& name)> requestRandom;
+    void applyMeasured (const Values& values, float newLevelDb, const juce::String& name);
     // For measuring: sets a whole sound at once, as a preset load does
     void applyForMeasuring (const Values& values, float newLevelDb) { applyAll (values, newLevelDb); }
+    // Every setting as it is now (real values; not Volume, which is yours)
+    Values currentValues() const;
+    // True while a whole sound is being set (a preset, Random, a project)
+    bool isApplying() const { return applying.load(); }
+    std::atomic<bool> applying { false };
 
     // Which preset is loaded. A sound of yours can share a factory sound's name, so presets are
     // told apart by what they are (a factory index or a file), not just by name. (Read from

@@ -95,12 +95,17 @@ TEST_CASE ("Every preset sits at the same loudness", "[levels][presets]")
 
 TEST_CASE ("A full 8-note chord at full velocity never needs the limiter", "[levels][presets]")
 {
+    // Every preset switched to Poly with the arp off (so the chord really is 8 notes, even on a
+    // mono bass or an arp preset): switching re-measures the level, so it still fits
     float worst = 0.0f;
     juce::String where;
     for (int i = 0; i < (int) factoryPresets().size(); ++i)
     {
         PluginProcessor plugin;
         plugin.presets.loadFactory (i);
+        render::setParam (plugin, Params::ID::voiceMode, 0.0f);
+        render::setParam (plugin, Params::ID::arpOn, 0.0f);
+        plugin.finishMeasuringForTests();
         plugin.takeLimiterReductionDb();
         std::vector<render::Note> chord;
         for (int n = 0; n < 8; ++n)
@@ -132,6 +137,7 @@ TEST_CASE ("Changing preset never moves your Volume knob", "[levels][presets]")
         CHECK (std::abs (volume->convertFrom0to1 (volume->getValue()) + 7.0f) < 0.01f);
     }
     plugin.presets.randomise();
+    plugin.finishMeasuringForTests();
     auto* volume = plugin.apvts.getParameter (Params::ID::masterVolume);
     CHECK (std::abs (volume->convertFrom0to1 (volume->getValue()) + 7.0f) < 0.01f);
 }
@@ -176,15 +182,21 @@ TEST_CASE ("The reported tail covers what really rings on", "[levels]")
                  { Params::ID::reverbOn, 1.0f }, { Params::ID::reverbSize, size }, { Params::ID::aRelease, 0.05f } })
             render::setParam (plugin, id, v);
         const auto tail = plugin.getTailLengthSeconds();
-        auto r = render::play (plugin, { { 0.0, 0.2, 60, 1.0f } }, 0.3 + std::min (tail, 30.0) + 1.0);
+        // At 60 BPM (the slowest echoes the tail allows for), and for the whole tail it reports
+        render::SongPlayHead song;
+        song.bpm = 60.0;
+        song.playing = false;
+        auto r = render::play (plugin, { { 0.0, 0.2, 60, 1.0f } }, 0.3 + tail + 1.0, {}, &song);
         // Find the last moment the sound is above -80 dB
         int last = 0;
         for (int i = 0; i < r.audio.getNumSamples(); ++i)
             if (std::abs (r.audio.getSample (0, i)) > 1.0e-4f)
                 last = i;
         const auto rings = last / render::sampleRate - 0.2;
+        std::printf ("[levels] tail: feedback %.1f, size %.1f rings %.1f s, reports %.1f s\n", feedback, size, rings, tail);
         INFO ("Feedback " << feedback << ", size " << size << ": rings " << rings << " s, reports " << tail << " s");
         CHECK (rings <= tail);
+        CHECK (rings >= 0.25 * tail); // and not so long that the host works for nothing
     }
 }
 
@@ -241,17 +253,28 @@ TEST_CASE ("Random sounds come out about as loud as the factory sounds", "[level
     {
         PluginProcessor plugin;
         const auto started = juce::Time::getMillisecondCounterHiRes();
-        plugin.presets.randomise();
+        plugin.presets.randomise(); // returns at once: the sound is measured in the background...
         slowest = std::max (slowest, juce::Time::getMillisecondCounterHiRes() - started);
+        plugin.finishMeasuringForTests(); // ...and arrives when it's done
         const auto name = plugin.presets.getCurrentName();
         auto r = render::play (plugin, render::phrase(), 6.0);
         const auto loudness = loudest300ms (r.audio, render::sampleRate);
         lowest = std::min (lowest, loudness);
         highest = std::max (highest, loudness);
-        INFO (name << ": " << loudness << " dB");
-        CHECK (std::abs (loudness - targetLoudness) <= 1.5);
+        // An 8-note chord at full velocity: never limited. A sound may sit below the target only
+        // because that chord would otherwise be too loud (then it peaks right at the cap).
+        std::vector<render::Note> chord;
+        for (int n = 0; n < 8; ++n)
+            chord.push_back ({ 0.0, 2.0, 48 + n * 3, 1.0f });
+        plugin.takeLimiterReductionDb();
+        auto c = render::play (plugin, chord, 2.5);
+        const auto squash = plugin.takeLimiterReductionDb();
+        const auto chordPeak = peakDb (c.audio);
+        INFO (name << ": " << loudness << " dB; its 8-note chord peaks at " << chordPeak << " dB, limited by " << squash << " dB");
+        CHECK (squash < 0.5f);
+        CHECK ((std::abs (loudness - targetLoudness) <= 1.5 || (loudness < targetLoudness && chordPeak > LevelMeter::chordPeakDb - 1.5)));
     }
-    std::printf ("[levels] 24 Random sounds: from %.1f to %.1f dB (target %.1f); slowest press took %.0f ms\n", lowest, highest,
-                 targetLoudness, slowest);
-    CHECK (slowest < 1000.0); // measuring must feel like a click, even on this slow machine
+    std::printf ("[levels] 24 Random sounds: from %.1f to %.1f dB (target %.1f); the slowest press held the screen %.1f ms\n",
+                 lowest, highest, targetLoudness, slowest);
+    CHECK (slowest < 20.0); // the screen (and the host's screen) never waits for the measuring
 }

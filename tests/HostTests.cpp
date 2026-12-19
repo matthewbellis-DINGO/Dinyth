@@ -136,6 +136,12 @@ TEST_CASE ("The audio thread never allocates memory", "[host][realtime]")
                 midi.addEvent (juce::MidiMessage::allNotesOff (1), 0);
             if (block == 250)
                 midi.addEvent (juce::MidiMessage::pitchWheel (1, 12000), 0);
+            if (block % 30 == 7) // a long SysEx message (a host or controller can send them any time)
+            {
+                const juce::uint8 sysex[30] = { 0xf0, 0x41, 0x10, 0x42, 0x12, 0x40, 0x00, 0x7f, 0x00, 0x41, 0x01, 0x02, 0x03, 0x04, 0x05,
+                                                0x06, 0x07, 0x08, 0x09, 0x0a, 0x0b, 0x0c, 0x0d, 0x0e, 0x0f, 0x10, 0x11, 0x12, 0x13, 0xf7 };
+                midi.addEvent (sysex, 30, 3);
+            }
             if (block % 50 == 25) // a knob moves (on the "message thread", between blocks)
                 render::setParam (plugin, Params::ID::cutoff, 300.0f + 50.0f * (float) (block % 100));
             if (block == 300)
@@ -155,6 +161,29 @@ TEST_CASE ("The audio thread never allocates memory", "[host][realtime]")
         const auto made = allocationsWhileProcessing.load() - before;
         if (made > 0 && where.isEmpty())
             where = factoryPresets()[(size_t) i].name;
+        total += made;
+    }
+    // The arp's biggest pattern: every key down, 3 octaves, Up-Down
+    {
+        PluginProcessor plugin;
+        render::setParam (plugin, Params::ID::arpOn, 1.0f);
+        render::setParam (plugin, Params::ID::arpOctaves, 2.0f);
+        render::setParam (plugin, Params::ID::arpMode, 2.0f);
+        plugin.setPlayConfigDetails (0, 2, 48000.0, 512);
+        plugin.prepareToPlay (48000.0, 512);
+        juce::AudioBuffer<float> buffer (2, 512);
+        juce::MidiBuffer midi;
+        for (int n = 0; n < 128; ++n)
+            midi.addEvent (juce::MidiMessage::noteOn (1, n, 0.5f), 0);
+        const auto before = allocationsWhileProcessing.load();
+        for (int block = 0; block < 50; ++block)
+        {
+            processCounting (plugin, buffer, midi);
+            midi.clear();
+        }
+        const auto made = allocationsWhileProcessing.load() - before;
+        if (made > 0 && where.isEmpty())
+            where = "every key held, arp 3 octaves Up-Down";
         total += made;
     }
     std::printf ("[host] allocations on the audio thread: %ld%s%s\n", total, where.isEmpty() ? "" : ", first in ", where.toRawUTF8());
@@ -870,11 +899,17 @@ TEST_CASE ("A bad number (NaN or infinity) never gets stuck in the sound", "[hos
         juce::MidiBuffer midi;
         midi.addEvent (juce::MidiMessage::noteOn (1, 60, 0.8f), 0);
         p.cutoff = nan;
-        buffer.clear();
-        engine.process (buffer, midi, p, tempo);
-        CHECK (std::isfinite (buffer.getSample (0, 300)));
-        CHECK (std::isfinite (buffer.getRMSLevel (0, 0, 512)));
-        CHECK (engine.activeVoiceCount() == 0);
+        bool badStayedOut = true;
+        for (int b = 0; b < 10; ++b)
+        {
+            buffer.clear();
+            engine.process (buffer, midi, p, tempo);
+            midi.clear();
+            badStayedOut = badStayedOut && std::isfinite (buffer.getRMSLevel (0, 0, 512)) && std::isfinite (buffer.getRMSLevel (1, 0, 512));
+        }
+        // (With GCC the NaN reaches the voice, which stops. MSVC's fast maths clamps it to a
+        // legal cutoff first, so the voice plays on. Either way nothing bad comes out.)
+        CHECK (badStayedOut);
 
         p.cutoff = 2000.0f;
         midi.clear();
@@ -977,4 +1012,37 @@ TEST_CASE ("The on-screen keyboard plays without the audio thread waiting on the
     plugin.processBlock (buffer, midi);
     plugin.updateKeyboardDisplay();
     CHECK (! plugin.keyboardState.isNoteOn (1, 60));
+}
+
+TEST_CASE ("Dinyth goes to sleep soon after the last echo dies away", "[host][cpu]")
+{
+    // A short echo and no feedback: once it's gone (and a second of quiet has passed), there's
+    // nothing left to do. It must not keep working for the length of the longest possible delay.
+    struct Case
+    {
+        const char* name;
+        std::vector<std::pair<const char*, float>> settings;
+        double within;
+    };
+    const Case cases[] = {
+        { "dry", {}, 2.5 },
+        { "1/16 delay, no feedback", { { Params::ID::delayOn, 1.0f }, { Params::ID::delayTime, 0.0f }, { Params::ID::delayFeedback, 0.0f } }, 2.5 },
+        { "1/2 delay, some feedback", { { Params::ID::delayOn, 1.0f }, { Params::ID::delayTime, 7.0f }, { Params::ID::delayFeedback, 0.3f } }, 14.0 },
+    };
+    for (auto& c : cases)
+    {
+        PluginProcessor plugin;
+        render::setParam (plugin, Params::ID::aRelease, 0.05f);
+        for (auto [id, v] : c.settings)
+            render::setParam (plugin, id, v);
+        double asleepAt = -1.0;
+        render::play (plugin, { { 0.0, 0.1, 60 } }, 20.0, [&] (int block) {
+            if (asleepAt < 0.0 && plugin.isSleepingForTests())
+                asleepAt = block * render::blockSize / render::sampleRate;
+        });
+        std::printf ("[host] asleep after: %-26s %.1f s\n", c.name, asleepAt);
+        INFO (c.name << ": asleep at " << asleepAt << " s");
+        CHECK (asleepAt > 0.0);
+        CHECK (asleepAt < c.within);
+    }
 }

@@ -72,6 +72,7 @@ void PresetManager::applyAll (const std::vector<std::pair<juce::String, float>>&
     // defaults first would let the audio thread hear Init for a moment.) Volume is yours: a
     // preset never touches it; its own level goes in levelDb instead.
     changeSequence.fetch_add (1, std::memory_order_acq_rel); // odd: the audio thread keeps the old settings
+    applying.store (true);
     for (auto* param : apvts.processor.getParameters())
         if (auto* p = dynamic_cast<juce::RangedAudioParameter*> (param))
         {
@@ -87,7 +88,24 @@ void PresetManager::applyAll (const std::vector<std::pair<juce::String, float>>&
                 onApplyStepForTests();
         }
     levelDb.store (newLevelDb);
+    applying.store (false);
     changeSequence.fetch_add (1, std::memory_order_acq_rel); // even again: take the new settings
+}
+
+PresetManager::Values PresetManager::currentValues() const
+{
+    Values values;
+    for (auto* param : apvts.processor.getParameters())
+        if (auto* p = dynamic_cast<juce::RangedAudioParameter*> (param))
+            if (p->getParameterID() != Params::ID::masterVolume)
+                values.push_back ({ p->getParameterID(), p->convertFrom0to1 (p->getValue()) });
+    return values;
+}
+
+void PresetManager::applyMeasured (const Values& values, float newLevelDb, const juce::String& name)
+{
+    applyAll (values, newLevelDb);
+    setCurrent (name, notInList, {});
 }
 
 void PresetManager::setCurrent (const juce::String& name, int factoryIndex, const juce::File& file)
@@ -354,6 +372,9 @@ void PresetManager::randomise()
     }
 
     batch = nullptr;
-    applyAll (values, measureLevel ? measureLevel (values) : initLevelDb());
-    setCurrent ("Random " + juce::String (random.nextInt ({ 100, 1000 })), notInList, {});
+    const auto name = "Random " + juce::String (random.nextInt ({ 100, 1000 }));
+    if (requestRandom)
+        requestRandom (values, name); // measured in the background, then applyMeasured
+    else
+        applyMeasured (values, initLevelDb(), name);
 }

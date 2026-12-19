@@ -9,7 +9,7 @@ namespace dsp
         physical.reserve (128);
         playing.reserve (128);
         base.reserve (128);
-        pattern.reserve (512);
+        pattern.reserve (800); // 128 keys x 3 octaves, Up-Down: 766
         output.ensureSize (32768); // room for well over a thousand events a block
         reset();
     }

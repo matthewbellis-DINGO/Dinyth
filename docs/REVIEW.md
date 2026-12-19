@@ -48,6 +48,7 @@ careful user would notice problems; 0 = broken.
 | 2 | 18 Dec 2026 | working tree after a0ed014 | – | – | – | – | – | – | – | – | 6.5 (no scorecard yet) |
 | 3 | 18 Dec 2026 | e49db8a | 7 | 5 | 8 | 6 | 7 | 6 | 6 | 6 | 6.4 |
 | 4 | 18 Dec 2026 | 4ce155e | 7 | 7 | 8 | 7 | 6 | 7 | 7 | 6 | 6.9 |
+| 5 | 18 Dec 2026 | 655584d | 8 | 9 | 7 | 7 | 8 | 7 | 7 | 6 | 7.4 |
 
 ## Listening checklist (Matthew, in Waveform, about 5 minutes)
 

@@ -89,8 +89,20 @@ namespace dsp
                       float mix, bool pingPong, bool on);
         // Everything in the lines becomes silence (without clearing them all at once)
         void forget() { staleAge = 0; }
-        // True once the lines hold nothing you could hear: fed silence for their whole length
-        bool isEmpty() const { return std::max (quietWrites, samplesSinceOff) >= line[0].size(); }
+        // True once nothing you could hear can come out: only silence has gone in for as far
+        // back as the echoes reach now (or the lines are empty)
+        bool isEmpty() const
+        {
+            const auto reach = (int) std::max ({ time.value, headTarget, crossfade < 1.0f ? fadeFromTime : 0.0f }) + 8;
+            return samplesSinceOff >= line[0].size() || quietWrites >= reach;
+        }
+        // Going to sleep: what's older than the silence is treated as silence too, in case the
+        // delay time is turned up later and would reach back to it
+        void forgetOlderThanSilence()
+        {
+            if (quietWrites < line[0].size())
+                staleAge = staleAge >= 0 ? std::min (staleAge, quietWrites) : quietWrites;
+        }
 
     private:
         float sampleRate = 48000.0f;
@@ -234,6 +246,7 @@ namespace dsp
         // Nothing left ringing in the effects with memory (delay and reverb): safe to stop
         // processing until the next note. The others remember under 50 ms.
         bool isEmpty() const { return delay.isEmpty() && reverb.isEmpty(); }
+        void prepareForSleep() { delay.forgetOlderThanSilence(); }
         // Drops everything still in the effects (after a bypass, it's all from before). The
         // output was silent, so starting again from silence can't click.
         void forgetTails()

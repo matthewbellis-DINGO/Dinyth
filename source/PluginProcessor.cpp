@@ -40,7 +40,126 @@ struct PluginProcessor::RawParams
 };
 
 //==============================================================================
-PluginProcessor::PluginProcessor()
+// Measures sounds in the background (Random, and a sound switched to Poly/Mono or with the arp
+// switched on or off), so the screen never waits. It plays each sound through its own private
+// copy of Dinyth; the results are picked up on the screen's thread by its timer.
+struct PluginProcessor::Measurer : juce::Thread, juce::Timer
+{
+    struct Job
+    {
+        bool random = false;          // a whole new sound (Random), or just a new level for this one
+        PresetManager::Values values;
+        juce::String name;
+        int soundVersion = 0;         // which sound it was for (a level is dropped if it changed)
+        int serial = 0;
+    };
+
+    explicit Measurer (PluginProcessor& o) : juce::Thread ("Dinyth level meter"), owner (o)
+    {
+        meter.reset (new PluginProcessor (MeterTag {})); // made here, on the screen's thread
+        startThread (juce::Thread::Priority::low);
+        startTimerHz (20);
+    }
+
+    ~Measurer() override
+    {
+        stopTimer();
+        signalThreadShouldExit();
+        notify();
+        stopThread (10000);
+    }
+
+    void request (Job job)
+    {
+        {
+            const juce::ScopedLock sl (lock);
+            job.serial = ++serials;
+            (job.random ? latestRandom : latestLevel) = job.serial;
+            queue.push_back (std::move (job));
+        }
+        notify();
+    }
+
+    bool isIdle() const
+    {
+        const juce::ScopedLock sl (lock);
+        return queue.empty() && ! busy;
+    }
+
+    std::vector<std::pair<Job, float>> takeFinished()
+    {
+        const juce::ScopedLock sl (lock);
+        auto finished = std::move (done);
+        done.clear();
+        return finished;
+    }
+
+    bool isLatest (const Job& job) const
+    {
+        const juce::ScopedLock sl (lock);
+        return job.serial == (job.random ? latestRandom : latestLevel);
+    }
+
+    void run() override
+    {
+        while (! threadShouldExit())
+        {
+            Job job;
+            {
+                const juce::ScopedLock sl (lock);
+                if (queue.empty())
+                    job.serial = 0;
+                else
+                {
+                    job = std::move (queue.front());
+                    queue.erase (queue.begin());
+                    busy = true;
+                }
+            }
+            if (job.serial == 0)
+            {
+                wait (-1);
+                continue;
+            }
+            const auto wanted = isLatest (job); // a newer request makes this one pointless
+            const auto level = wanted ? measureWith (*meter, job.values) : 0.0f;
+            const juce::ScopedLock sl (lock);
+            if (wanted)
+                done.push_back ({ std::move (job), level });
+            busy = false;
+        }
+    }
+
+    void timerCallback() override { owner.applyMeasurements(); }
+
+    PluginProcessor& owner;
+    std::unique_ptr<PluginProcessor> meter;
+    juce::CriticalSection lock;
+    std::vector<Job> queue;
+    std::vector<std::pair<Job, float>> done;
+    int serials = 0, latestRandom = 0, latestLevel = 0;
+    bool busy = false;
+};
+
+//==============================================================================
+PluginProcessor::PluginProcessor() : PluginProcessor (MeterTag {})
+{
+    isMeter = false;
+    // Random sounds, and sounds switched between Poly and Mono or with the arp switched on or
+    // off, get measured (in the background) so they keep the factory sounds' loudness
+    presets.requestRandom = [this] (const PresetManager::Values& values, const juce::String& name) {
+        Measurer::Job job;
+        job.random = true;
+        job.values = values;
+        job.name = name;
+        measurer->request (std::move (job));
+    };
+    for (auto* id : { Params::ID::voiceMode, Params::ID::arpOn })
+        apvts.addParameterListener (id, &shapeListener);
+    measurer = std::make_unique<Measurer> (*this);
+}
+
+PluginProcessor::PluginProcessor (MeterTag)
     : AudioProcessor (BusesProperties().withOutput ("Output", juce::AudioChannelSet::stereo(), true))
 {
     raw = std::make_unique<RawParams> (apvts);
@@ -49,50 +168,108 @@ PluginProcessor::PluginProcessor()
     EngineParams warmUp;
     readParams (warmUp);
     keyboardState.addListener (&keyboardListener);
-    presets.measureLevel = [] (const PresetManager::Values& values) { return measureLevel (values); };
 }
 
-float PluginProcessor::measureLevel (const PresetManager::Values& values)
+void PluginProcessor::ShapeListener::parameterChanged (const juce::String&, float)
 {
-    // Plays the test phrase through a private copy of Dinyth, away from the real one, and
-    // works out the level that puts it at the factory sounds' loudness. At 32 kHz and only as
-    // long as the phrase, so it takes a moment. (Below 32 kHz the top octave would be missing.)
+    // (any thread: the host can automate these) Just a note; the measurer's timer picks it up
+    if (! owner.isMeter && ! owner.presets.isApplying())
+        owner.soundShapeChanged.store (true);
+}
+
+void PluginProcessor::applyMeasurements()
+{
+    if (measurer == nullptr)
+        return;
+    if (soundShapeChanged.exchange (false))
+    {
+        Measurer::Job job;
+        job.values = presets.currentValues();
+        job.soundVersion = presets.getCurrentVersion();
+        measurer->request (std::move (job));
+    }
+    for (auto& [job, level] : measurer->takeFinished())
+    {
+        if (! measurer->isLatest (job))
+            continue;
+        if (job.random)
+            presets.applyMeasured (job.values, level, job.name);
+        else if (job.soundVersion == presets.getCurrentVersion())
+            presets.setLevelDb (level); // the Volume glides to it
+    }
+}
+
+void PluginProcessor::finishMeasuringForTests()
+{
+    const auto giveUp = juce::Time::getMillisecondCounterHiRes() + 30000.0;
+    applyMeasurements();
+    while ((! measurer->isIdle() || soundShapeChanged.load()) && juce::Time::getMillisecondCounterHiRes() < giveUp)
+    {
+        juce::Thread::sleep (2);
+        applyMeasurements();
+    }
+    applyMeasurements();
+}
+
+float PluginProcessor::measureWith (PluginProcessor& meter, const PresetManager::Values& values)
+{
+    // Plays the test phrase through the private copy and works out the level that puts it at
+    // the factory sounds' loudness. At 32 kHz and only as long as the phrase. (Below 32 kHz the
+    // top octave would be missing.)
     constexpr double rate = 32000.0;
     constexpr int block = 512;
-    PluginProcessor meter;
-    meter.presets.measureLevel = nullptr;
     const auto startLevel = PresetManager::defaultLevelDb();
     meter.presets.applyForMeasuring (values, startLevel);
-    meter.setPlayConfigDetails (0, 2, rate, block);
-    meter.prepareToPlay (rate, block);
-    const auto total = (int) (4.0 * rate);
-    juce::AudioBuffer<float> audio (2, total), buffer (2, block);
-    for (int start = 0; start < total; start += block)
-    {
-        const auto length = std::min (block, total - start);
-        juce::MidiBuffer midi;
-        for (auto& n : LevelMeter::phrase())
+    auto play = [&] (const std::vector<LevelMeter::Note>& notes, double seconds) {
+        meter.setPlayConfigDetails (0, 2, rate, block);
+        meter.prepareToPlay (rate, block);
+        const auto total = (int) (seconds * rate);
+        juce::AudioBuffer<float> audio (2, total), buffer (2, block);
+        for (int start = 0; start < total; start += block)
         {
-            const auto on = (int) (n.start * rate), off = (int) ((n.start + n.length) * rate);
-            if (on >= start && on < start + length)
-                midi.addEvent (juce::MidiMessage::noteOn (1, n.note, n.velocity), on - start);
-            if (off >= start && off < start + length)
-                midi.addEvent (juce::MidiMessage::noteOff (1, n.note), off - start);
+            const auto length = std::min (block, total - start);
+            juce::MidiBuffer midi;
+            for (auto& n : notes)
+            {
+                const auto on = (int) (n.start * rate), off = (int) ((n.start + n.length) * rate);
+                if (on >= start && on < start + length)
+                    midi.addEvent (juce::MidiMessage::noteOn (1, n.note, n.velocity), on - start);
+                if (off >= start && off < start + length)
+                    midi.addEvent (juce::MidiMessage::noteOff (1, n.note), off - start);
+            }
+            buffer.setSize (2, length, false, false, true);
+            buffer.clear();
+            meter.processBlock (buffer, midi);
+            audio.copyFrom (0, start, buffer, 0, 0, length);
+            audio.copyFrom (1, start, buffer, 1, 0, length);
         }
-        buffer.setSize (2, length, false, false, true);
-        buffer.clear();
-        meter.processBlock (buffer, midi);
-        audio.copyFrom (0, start, buffer, 0, 0, length);
-        audio.copyFrom (1, start, buffer, 1, 0, length);
-    }
-    const auto loudness = LevelMeter::loudestDb (audio, rate);
+        return audio;
+    };
+
+    // As loud as the factory sounds...
+    const auto loudness = LevelMeter::loudestDb (play (LevelMeter::phrase(), 4.0), rate);
     if (loudness < -90.0)
         return startLevel; // silent (shouldn't happen): leave it alone
-    return juce::jlimit (-30.0f, 24.0f, startLevel + (float) (LevelMeter::targetDb - loudness));
+    auto level = startLevel + (float) (LevelMeter::targetDb - loudness);
+
+    // ...but never so loud that a full 8-note chord at full velocity needs the limiter
+    std::vector<LevelMeter::Note> chord;
+    for (int n = 0; n < 8; ++n)
+        chord.push_back ({ 0.0, 2.0, 48 + n * 3, 1.0f });
+    const auto loudestChord = play (chord, 2.5);
+    const auto peak = std::max (loudestChord.getMagnitude (0, 0, loudestChord.getNumSamples()),
+                                loudestChord.getMagnitude (1, 0, loudestChord.getNumSamples()));
+    if (peak > 1.0e-6f)
+        level = std::min (level, startLevel + (LevelMeter::chordPeakDb - juce::Decibels::gainToDecibels (peak)));
+    return juce::jlimit (-30.0f, 24.0f, level);
 }
 
 PluginProcessor::~PluginProcessor()
 {
+    measurer.reset(); // first: its thread and timer use the rest
+    if (! isMeter)
+        for (auto* id : { Params::ID::voiceMode, Params::ID::arpOn })
+            apvts.removeParameterListener (id, &shapeListener);
     keyboardState.removeListener (&keyboardListener);
 }
 
@@ -269,10 +446,13 @@ void PluginProcessor::processBlock (juce::AudioBuffer<float>& buffer, juce::Midi
     const auto numSamples = buffer.getNumSamples();
 
     // A block with no samples can still carry notes: keep them for the next block
+    // (SysEx and other long messages are skipped everywhere: Dinyth doesn't use them, and
+    // reading one as a MidiMessage would allocate memory on the audio thread)
     if (numSamples == 0)
     {
         for (const auto metadata : midi)
-            pendingMidi.addEvent (metadata.getMessage(), 0);
+            if (metadata.numBytes <= 3)
+                pendingMidi.addEvent (metadata.data, metadata.numBytes, 0);
         midi.clear();
         return;
     }
@@ -289,10 +469,11 @@ void PluginProcessor::processBlock (juce::AudioBuffer<float>& buffer, juce::Midi
         fx.forgetTails();
     }
     for (const auto metadata : pendingMidi)
-        incoming.addEvent (metadata.getMessage(), 0);
+        incoming.addEvent (metadata.data, metadata.numBytes, 0);
     pendingMidi.clear();
     for (const auto metadata : midi)
-        incoming.addEvent (metadata.getMessage(), metadata.samplePosition);
+        if (metadata.numBytes <= 3)
+            incoming.addEvent (metadata.data, metadata.numBytes, metadata.samplePosition);
 
     // The on-screen keyboard's notes join in (from a lock-free queue: never wait for the
     // screen), and the host's notes go the other way to light up the keys
@@ -301,6 +482,8 @@ void PluginProcessor::processBlock (juce::AudioBuffer<float>& buffer, juce::Midi
     });
     for (const auto metadata : midi)
     {
+        if (metadata.numBytes > 3)
+            continue;
         const auto m = metadata.getMessage();
         if (m.isNoteOnOrOff() && ! audioToScreen.push ({ m.getNoteNumber(), m.isNoteOn() ? m.getFloatVelocity() : 0.0f }))
             displayMissedNotes.store (true);
@@ -390,6 +573,8 @@ void PluginProcessor::processBlock (juce::AudioBuffer<float>& buffer, juce::Midi
         && fx.isEmpty())
     {
         buffer.clear();
+        if (! sleeping)
+            fx.prepareForSleep();
         if (buffer.getNumChannels() >= 2)
             fx.skip (buffer.getWritePointer (0), buffer.getWritePointer (1), numSamples, params, tempo);
         else
@@ -536,7 +721,9 @@ void PluginProcessor::setStateInformation (const void* data, int sizeInBytes)
     presets.changeSequence.fetch_add (1, std::memory_order_acq_rel); // odd: being changed
     // (projects saved before preset levels existed kept their level in Volume: no extra level)
     presets.setLevelDb (level);
+    presets.applying.store (true); // the project's own level stands: no re-measuring
     apvts.replaceState (state);
+    presets.applying.store (false);
     presets.changeSequence.fetch_add (1, std::memory_order_acq_rel); // even again
 }
 

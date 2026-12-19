@@ -49,6 +49,7 @@ TEST_CASE ("A saved user preset loads back exactly", "[state][presets]")
     PresetManager::setUserFolderForTests (scratch);
     PluginProcessor plugin;
     plugin.presets.randomise();
+    plugin.finishMeasuringForTests();
     std::map<juce::String, float> before;
     for (auto* param : plugin.getParameters())
         if (auto* p = dynamic_cast<juce::RangedAudioParameter*> (param))
@@ -123,4 +124,99 @@ TEST_CASE ("Your own sound with a factory sound's name never gets mixed up with 
 
     PresetManager::setUserFolderForTests ({});
     folder.deleteRecursively();
+}
+
+TEST_CASE ("Every setting typed as text in the host reads back as the same setting", "[state][params]")
+{
+    // Hosts let you type a value ("200 Hz", "35 ms", "Off"): what you type, in the form Dinyth
+    // shows it, must give that same setting back
+    PluginProcessor plugin;
+    int checked = 0;
+    for (auto* p : plugin.getParameters())
+    {
+        if (dynamic_cast<juce::AudioParameterFloat*> (p) == nullptr)
+            continue;
+        auto* f = static_cast<juce::RangedAudioParameter*> (p); // (getText is public here)
+        for (int step = 0; step <= 20; ++step)
+        {
+            const auto position = (float) step / 20.0f;
+            const auto shown = f->getText (position, 100);
+            const auto back = f->getValueForText (shown);
+            INFO (f->getParameterID() << ": shown as \"" << shown << "\" read back as \"" << f->getText (back, 100) << "\"");
+            CHECK (f->getText (back, 100) == shown);
+            ++checked;
+        }
+    }
+    CHECK (checked > 500);
+}
+
+TEST_CASE ("Settings are only ever added, never changed or removed", "[state][params]")
+{
+    // Projects and presets store settings by ID, and factory presets store only what differs
+    // from the defaults. So an ID, range, default or choice list must never change once it's out:
+    // tests/reference/parameters.csv lists them all, and only new lines at the end may be added
+    // (DINYTH_UPDATE_PARAMETERS=1 adds them).
+    PluginProcessor plugin;
+    juce::StringArray now;
+    for (auto* p : plugin.getParameters())
+    {
+        auto* r = dynamic_cast<juce::RangedAudioParameter*> (p);
+        REQUIRE (r != nullptr);
+        const auto& range = r->getNormalisableRange();
+        juce::String line;
+        line << r->getParameterID() << "," << r->getName (100) << "," << juce::String (range.start, 4) << ","
+             << juce::String (range.end, 4) << "," << juce::String (range.skew, 5) << ","
+             << juce::String (r->convertFrom0to1 (r->getDefaultValue()), 4);
+        if (auto* c = dynamic_cast<juce::AudioParameterChoice*> (p))
+            line << "," << c->choices.joinIntoString ("|");
+        now.add (line);
+    }
+    const auto file = juce::File (__FILE__).getSiblingFile ("reference").getChildFile ("parameters.csv");
+    juce::StringArray saved;
+    saved.addLines (file.loadFileAsString());
+    saved.removeEmptyStrings();
+    const auto update = juce::SystemStats::getEnvironmentVariable ("DINYTH_UPDATE_PARAMETERS", {}).isNotEmpty();
+    if (saved.isEmpty() && ! update)
+        FAIL ("tests/reference/parameters.csv is missing");
+    for (int i = 0; i < saved.size(); ++i)
+    {
+        INFO ("Line " << (i + 1) << " was \"" << saved[i] << "\", now \"" << (i < now.size() ? now[i] : juce::String ("(missing)")) << "\"");
+        CHECK ((i < now.size() && now[i] == saved[i]));
+    }
+    if (now.size() > saved.size())
+    {
+        if (update)
+        {
+            for (int i = saved.size(); i < now.size(); ++i)
+                saved.add (now[i]);
+            file.replaceWithText (saved.joinIntoString ("\n") + "\n");
+        }
+        else
+            FAIL ("New settings aren't in tests/reference/parameters.csv yet: run with DINYTH_UPDATE_PARAMETERS=1");
+    }
+}
+
+TEST_CASE ("Reopening a project keeps its level, and switching to Poly re-measures it", "[state][presets]")
+{
+    // A mono bass at its own level, saved and reopened: the same level (no re-measuring).
+    // Then switched to Poly: measured again in the background, so chords don't come out too loud.
+    int rolling = -1;
+    for (int i = 0; i < (int) factoryPresets().size(); ++i)
+        if (factoryPresets()[(size_t) i].name == "Rolling House")
+            rolling = i;
+    REQUIRE (rolling >= 0);
+    PluginProcessor plugin;
+    plugin.presets.loadFactory (rolling);
+    const auto ownLevel = plugin.presets.getLevelDb();
+    juce::MemoryBlock saved;
+    plugin.getStateInformation (saved);
+
+    PluginProcessor reopened;
+    reopened.setStateInformation (saved.getData(), (int) saved.getSize());
+    reopened.finishMeasuringForTests();
+    CHECK (std::abs (reopened.presets.getLevelDb() - ownLevel) < 0.001f);
+
+    render::setParam (reopened, Params::ID::voiceMode, 0.0f);
+    reopened.finishMeasuringForTests();
+    CHECK (reopened.presets.getLevelDb() < ownLevel - 2.0f); // eight notes at once need less level than one
 }
