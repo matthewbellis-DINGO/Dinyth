@@ -902,41 +902,65 @@ TEST_CASE ("Sounds the same at every buffer size", "[quality][presets]")
     CHECK (worst < -60.0);
 }
 
-TEST_CASE ("High notes stay clean at 44.1 kHz too", "[quality]")
+TEST_CASE ("High notes stay clean, driven and resonant too", "[quality]")
 {
-    for (auto rate : { 44100.0, 48000.0 })
-        for (auto pulse : { false, true })
-        {
-            PluginProcessor plugin;
-            set (plugin, { { Params::ID::cutoff, 20000.0f }, { Params::ID::vintage, 0.0f }, { Params::ID::filterEnv, 0.0f },
-                           { Params::ID::resonance, 0.0f }, { Params::ID::subLevel, 0.0f }, { Params::ID::chorusMode, 0.0f } });
-            if (juce::SystemStats::getEnvironmentVariable ("DINYTH_NODRIVE", {}).isNotEmpty())
-                set (plugin, { { Params::ID::filterDrive, 0.0f } });
-            if (pulse)
-                set (plugin, { { Params::ID::sawLevel, 0.0f }, { Params::ID::pulseLevel, 1.0f }, { Params::ID::pulseWidth, 0.6f } });
-            auto take = renderAt (plugin, rate, 512, 2.0, { { 0.0, 2.0, 96 } });
-            const auto power = spectrum (take, 0.2, 1.9, 15);
-            const auto binHz = rate / 32768.0;
-            // Find the real pitch, then count everything that isn't a harmonic of it
-            auto f0 = 2093.0;
-            size_t best = 0;
-            for (auto k = (size_t) (f0 * 0.97 / binHz); k < (size_t) (f0 * 1.03 / binHz); ++k)
-                if (power[k] > power[best])
-                    best = k;
-            f0 = best * binHz;
-            double total = 0.0, inharmonic = 0.0;
-            for (size_t k = 1; k < power.size() && k * binHz < 16000.0; ++k)
-            {
-                const auto f = k * binHz;
-                const auto nearest = std::round (f / f0) * f0;
-                total += power[k];
-                if (std::abs (f - nearest) > 40.0)
-                    inharmonic += power[k];
-            }
-            const auto db = 10.0 * std::log10 (inharmonic / total);
-            std::printf ("[quality] aliasing, C7 %s at %.1f kHz: %.1f dB\n", pulse ? "pulse" : "saw", rate / 1000.0, db);
-            CHECK (db < -70.0); // measured about -74 dB (4-sample corrections, smoothed clippers): a few dB worse would fail
-        }
+    // Everything under 16 kHz that isn't a harmonic of the note is aliasing. Checked with the
+    // default filter, and with Filter Drive and Resonance up (where the soft clipper works hardest).
+    struct Patch { const char* name; float drive, resonance, cutoff, globalDrive, mode; double limit; };
+    const Patch patches[] = {
+        { "plain", -1.0f, 0.0f, 20000.0f, 0.0f, 0.0f, -73.0 },
+        { "drive 50%", 0.5f, 0.3f, 20000.0f, 0.0f, 0.0f, -75.0 },
+        { "drive 100%, resonance 70%", 1.0f, 0.7f, 20000.0f, 0.0f, 0.0f, -57.0 },
+        { "drive 100%, resonance 70%, 5 kHz", 1.0f, 0.7f, 5000.0f, 0.0f, 0.0f, -57.0 },
+        { "12 dB filter, drive 100%, resonance 70%", 1.0f, 0.7f, 20000.0f, 0.0f, 1.0f, -67.0 },
+        { "Drive 60%", -1.0f, 0.0f, 20000.0f, 0.6f, 0.0f, -74.0 },
+    };
+    for (auto& patch : patches)
+        for (auto rate : { 44100.0, 48000.0 })
+            for (auto note : { 84, 96 })
+                for (auto pulse : { false, true })
+                {
+                    PluginProcessor plugin;
+                    set (plugin, { { Params::ID::cutoff, patch.cutoff }, { Params::ID::vintage, 0.0f }, { Params::ID::filterEnv, 0.0f },
+                                   { Params::ID::resonance, patch.resonance }, { Params::ID::subLevel, 0.0f }, { Params::ID::chorusMode, 0.0f },
+                                   { Params::ID::filterMode, patch.mode } });
+                    if (patch.drive >= 0.0f)
+                        set (plugin, { { Params::ID::filterDrive, patch.drive } });
+                    if (patch.globalDrive > 0.0f)
+                        set (plugin, { { Params::ID::driveOn, 1.0f }, { Params::ID::driveAmount, patch.globalDrive } });
+                    if (pulse)
+                        set (plugin, { { Params::ID::sawLevel, 0.0f }, { Params::ID::pulseLevel, 1.0f }, { Params::ID::pulseWidth, 0.6f } });
+                    auto take = renderAt (plugin, rate, 512, 2.0, { { 0.0, 2.0, note } });
+                    const auto power = spectrum (take, 0.2, 1.9, 15);
+                    const auto binHz = rate / 32768.0;
+                    // Find the real pitch, then count everything that isn't a harmonic of it
+                    auto f0 = juce::MidiMessage::getMidiNoteInHertz (note);
+                    size_t best = 0;
+                    for (auto k = (size_t) (f0 * 0.97 / binHz); k < (size_t) (f0 * 1.03 / binHz); ++k)
+                        if (power[k] > power[best])
+                            best = k;
+                    // (between two bins: take the centre of the peak)
+                    double weight = 0.0, centre = 0.0;
+                    for (auto k = best - 2; k <= best + 2; ++k)
+                    {
+                        weight += power[k];
+                        centre += power[k] * (double) k;
+                    }
+                    f0 = centre / weight * binHz;
+                    double total = 0.0, inharmonic = 0.0;
+                    for (size_t k = 1; k < power.size() && (double) k * binHz < 16000.0; ++k)
+                    {
+                        const auto f = (double) k * binHz;
+                        const auto nearest = std::round (f / f0) * f0;
+                        total += power[k];
+                        if (std::abs (f - nearest) > 40.0)
+                            inharmonic += power[k];
+                    }
+                    const auto db = 10.0 * std::log10 (inharmonic / total);
+                    std::printf ("[quality] aliasing, %s %s, %s at %.1f kHz: %.1f dB\n", note == 84 ? "C6" : "C7", pulse ? "pulse" : "saw", patch.name, rate / 1000.0, db);
+                    INFO (patch.name << ", note " << note << (pulse ? " pulse" : " saw") << " at " << rate);
+                    CHECK (db < patch.limit);
+                }
 }
 
 TEST_CASE ("Light on the CPU, and no slow-down as sounds fade to silence", "[quality][cpu]")

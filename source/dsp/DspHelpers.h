@@ -204,9 +204,11 @@ namespace dsp
         // The sample written `delay` samples ago (delay >= 1)
         float read (float delay) const
         {
-            const auto pos = (float) writePos - delay;
-            auto i = (int) std::floor (pos);
-            const auto f = pos - (float) i;
+            // (whole samples and the part in between kept apart: writePos can be half a million,
+            // which leaves a float too few digits for the part in between)
+            const auto whole = (int) std::ceil (delay);
+            const auto i = writePos - whole;
+            const auto f = (float) whole - delay;
             const auto xm1 = buffer[(size_t) ((i - 1) & mask)];
             const auto x0 = buffer[(size_t) (i & mask)];
             const auto x1 = buffer[(size_t) ((i + 1) & mask)];

@@ -12,7 +12,9 @@ name: Linux
 
 on:
   workflow_dispatch:
+  workflow_call: # a release waits for these too (build_and_test.yml)
   push:
+    branches: ['**'] # (a version tag runs them through build_and_test.yml)
   pull_request:
 
 concurrency:

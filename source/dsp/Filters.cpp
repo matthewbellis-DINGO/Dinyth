@@ -1,9 +1,21 @@
+#include <algorithm>
 #include "SynthParts.h"
 
 namespace dsp
 {
     namespace
     {
+        // Before the clipper: with the drive up, what's far above hearing (over about 30 kHz) is
+        // turned down, because the clipper would fold it back into what you do hear. With the
+        // drive low it goes through untouched. (Always one sample late, so nothing combs.)
+        inline F4 soften (F4 x, F4 amount, F4& last, F4& before)
+        {
+            const auto y = last + amount * (x - last - last + before);
+            before = last;
+            last = x;
+            return y;
+        }
+
         // Runs `Groups` groups of four lanes side by side. Step: one sample of the filter.
         template <typename Filter, int Groups>
         void runLanes (const FilterLane* lanes, const float* k, const float* drive, int from, int n)
@@ -34,6 +46,9 @@ namespace dsp
                 for (int t = 0; t < steps; ++t)
                 {
                     const F4 kNow (k[i + t]), driveNow (drive[i + t]);
+                    // How much softening: from a little drive on, and a second time from a lot
+                    const F4 softly (0.25f * std::clamp (drive[i + t] - 1.0f, 0.0f, 1.0f)),
+                             harder (0.25f * std::clamp (0.5f * drive[i + t] - 1.0f, 0.0f, 1.0f));
                     for (int q = 0; q < Groups; ++q)
                     {
                         F4* st[states];
@@ -42,7 +57,10 @@ namespace dsp
                             st[s] = &state[s][q];
                         for (int x = 0; x < outputs; ++x)
                             o[x] = &out[x][q][t];
-                        Filter::step (in[q][t] * driveNow, g[q][t], solve[q][t], kNow, st, o);
+                        constexpr auto m = Filter::states - 4; // (the last four states are the softening's)
+                        const auto once = soften (in[q][t], softly, *st[m], *st[m + 1]);
+                        const auto twice = soften (once, harder, *st[m + 2], *st[m + 3]);
+                        Filter::step (twice * driveNow, g[q][t], solve[q][t], kNow, st, o);
                     }
                 }
                 for (int t = steps; t < 4; ++t)
@@ -77,7 +95,7 @@ namespace dsp
             // Lanes nobody needs run on silence into the bin
             alignas (16) static constexpr float nothing[maxChunk + 4] {};
             float bin[3][maxChunk + 4];
-            float binState[6] {};
+            float binState[10] {};
             for (int first = 0; first < count; first += 8)
             {
                 FilterLane group[8];
@@ -93,8 +111,8 @@ namespace dsp
 
         struct LadderStep
         {
-            static constexpr int states = 6, outputs = 1;
-            static void step (F4 x, F4 G, F4 solve, F4 k, F4* const (&s)[6], F4* const (&out)[1])
+            static constexpr int states = 10, outputs = 1;
+            static void step (F4 x, F4 G, F4 solve, F4 k, F4* const (&s)[10], F4* const (&out)[1])
             {
                 // Where the four stages would end up with nothing coming in, then what goes in
                 // (solved exactly: no delay in the feedback)
@@ -103,7 +121,7 @@ namespace dsp
                 const auto r1 = G * *s[0] + *s[1];
                 const auto r2 = G2 * *s[0] + (G * *s[1] + *s[2]);
                 const auto r3 = G2 * r1 + (G * *s[2] + *s[3]);
-                const auto u = softClipSmooth ((x - k * (b * r3)) * solve, *s[4], *s[5]);
+                const auto u = softClipSmoother ((x - k * (b * r3)) * solve, *s[4], *s[5]);
 
                 // Each stage's output, written out in full so no stage waits for the one before
                 const auto y1 = G * u + b * *s[0];
@@ -123,8 +141,8 @@ namespace dsp
 
         struct SvfStep
         {
-            static constexpr int states = 4, outputs = 3;
-            static void step (F4 driven, F4 g, F4 a1, F4 k, F4* const (&ic)[4], F4* const (&out)[3])
+            static constexpr int states = 8, outputs = 3;
+            static void step (F4 driven, F4 g, F4 a1, F4 k, F4* const (&ic)[8], F4* const (&out)[3])
             {
                 const auto x = softClipSmooth (driven, *ic[2], *ic[3]) * F4 (1.0f / 0.7f);
                 const auto a2 = g * a1;

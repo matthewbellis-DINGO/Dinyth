@@ -183,4 +183,18 @@ namespace dsp
         lastTaken = taken;
         return x + average;
     }
+
+    // The same with the line cut in two (five points, not three): for the ladder, whose clipper is
+    // driven so hard that one sample can jump right across the curve
+    inline F4 softClipSmoother (F4 x, F4& last, F4& lastTaken)
+    {
+        const auto middle = (x + last) * F4 (0.5f);
+        const auto early = (last + middle) * F4 (0.5f), late = (middle + x) * F4 (0.5f);
+        const auto taken = softClip (x) - x;
+        const auto quarters = (softClip (early) - early) + (softClip (late) - late);
+        const auto average = (lastTaken + F4 (4.0f) * quarters + F4 (2.0f) * (softClip (middle) - middle) + taken) * F4 (1.0f / 12.0f);
+        last = x;
+        lastTaken = taken;
+        return x + average;
+    }
 }

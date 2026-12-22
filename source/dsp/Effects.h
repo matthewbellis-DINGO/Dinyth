@@ -91,7 +91,15 @@ namespace dsp
         void process (float* left, float* right, int numSamples, float delaySeconds, float feedback, float tone,
                       float mix, bool pingPong, bool on);
         // Everything in the lines becomes silence (without clearing them all at once)
-        void forget() { staleAge = 0; }
+        void forget()
+        {
+            staleAge = 0;
+            for (int ch = 0; ch < 2; ++ch) // (a bad number may have reached these too)
+            {
+                damp[ch].reset();
+                lowCut[ch].reset();
+            }
+        }
         // True once nothing you could hear can come out: only silence has gone in for as far
         // back as the echoes reach now (or the lines are empty)
         bool isEmpty() const

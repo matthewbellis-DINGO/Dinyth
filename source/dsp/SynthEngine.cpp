@@ -296,14 +296,14 @@ namespace dsp
             }
 
         // Then the sums that can go four at a time: the pitch, the cutoff and the level
-        const F4 one (1.0f), drift (0.07f * driftPitch), pitchEnvSemis (c.pitchEnvSemis);
+        const F4 one (1.0f), drift (0.07f * driftPitch);
         const F4 hzToStep (440.0f * invRate), maxCutoff (std::min (20000.0f, 0.42f * c.sampleRate));
         ChunkArray steps;
         for (int i = from; i < numSamples; i += 4)
         {
             const auto vintage = F4::load (c.vintage + i);
             const auto notePitch = F4::load (pitches + i);
-            const auto semis = notePitch + F4::load (c.pitch + i) + F4::load (pitchEnvs + i) * pitchEnvSemis
+            const auto semis = notePitch + F4::load (c.pitch + i) + F4::load (pitchEnvs + i) * c.pitchEnvSemis.four (i)
                                + vintage * (drift + F4 (0.06f) * F4::load (wandering + i));
             (hzToStep * exp2 ((semis - F4 (69.0f)) * F4 (1.0f / 12.0f))).store (steps + i);
 
@@ -777,6 +777,8 @@ namespace dsp
             sEnvAmt.reset (p.filterEnv);
             sLfoFilter.reset (targetLfoFilter);
             sLfoAmp.reset (p.lfoAmp);
+            sPitchEnv.reset (p.pEnvAmount);
+            sVibrato.reset (Params::vibratoSemitones (juce::jlimit (0.0f, 1.0f, p.lfoPitch + 0.12f * motion + 0.5f * modWheel * p.modWheelVib)));
             sAmpVel.reset (p.ampVel);
             sKeyTrack.reset (p.keyTrack);
             sFilterVel.reset (p.filterVel);
@@ -863,7 +865,7 @@ namespace dsp
 
         const auto pitchOffset = (float) (p.octave * 12 + p.tune);
         chunk.filterMode = p.filterMode;
-        chunk.pitchEnvSemis = p.pEnvAmount;
+        chunk.pitchEnvSemis = smoothed (sPitchEnv, p.pEnvAmount, length);
 
         // The LFO, either free in Hz or locked to the song
         const auto& tempo = blockTempo;
@@ -907,7 +909,7 @@ namespace dsp
         bend.process (bendTarget * p.bendRange);
         const auto bendStep = (bend.value - bendStart) / (float) length;
         const auto vibratoAmount = juce::jlimit (0.0f, 1.0f, p.lfoPitch + 0.12f * motion + 0.5f * modWheel * p.modWheelVib);
-        const auto vibrato = Params::vibratoSemitones (vibratoAmount);
+        const auto vibratoDepth = smoothed (sVibrato, Params::vibratoSemitones (vibratoAmount), length);
         const auto blendStep = lfoBlendStep;
 
         for (int i = 0; i < length; ++i)
@@ -924,11 +926,11 @@ namespace dsp
 
         // What the LFO moves, together with the knobs it moves around
         const Ramp bent { bendStart, bendStep };
-        const F4 one (1.0f), half (0.5f), vibratoDepth (vibrato), offset (pitchOffset);
+        const F4 one (1.0f), half (0.5f), offset (pitchOffset);
         for (int i = 0; i < length; i += 4)
         {
             const auto lfoNow = F4::load (lfoBuffer + i);
-            (offset + bent.four (i) + vibratoDepth * lfoNow).store (chunk.pitch + i);
+            (offset + bent.four (i) + vibratoDepth.four (i) * lfoNow).store (chunk.pitch + i);
             (cutoffOct.four (i) + lfoFilterOct.four (i) * lfoNow).store (chunk.cutoffOct + i);
             (one - lfoAmp.four (i) * half * (one - lfoNow)).store (chunk.tremolo + i);
             const auto widthNow = min (max (width.four (i) + pwm.four (i) * F4 (0.9f) * (half + half * lfoNow), F4 (0.0f)), F4 (0.95f));
@@ -1167,7 +1169,7 @@ namespace dsp
                 if (voices[i].isActive())
                     voices[i].release();
 
-            if (legato && wasHeld && voice.isActive())
+            if (legato && wasHeld && voice.isActive() && ! voice.isReleasing())
                 voice.slideTo (note, velocity);
             else
             {

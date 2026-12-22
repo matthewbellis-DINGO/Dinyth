@@ -128,6 +128,10 @@ namespace dsp
                 // The pedal is down: from now on the synth holds notes with it again
                 if (pedalDown)
                     output.addEvent (juce::MidiMessage::controllerEvent (1, 64, 127), 0);
+                // The keys still down carry on as a chord
+                for (auto& h : physical)
+                    for (int i = 0; i < h.count; ++i)
+                        output.addEvent (juce::MidiMessage::noteOn (1, h.note, juce::jlimit (0.05f, 1.0f, h.velocity)), 0);
             }
             wasOn = false;
 
@@ -136,7 +140,7 @@ namespace dsp
                 const auto m = metadata.getMessage();
                 if (m.isSustainPedalOn())
                     pedalDown = true;
-                else if (m.isSustainPedalOff())
+                else if (m.isSustainPedalOff() || m.isResetAllControllers())
                     pedalDown = false;
                 if (m.isNoteOn())
                     addPhysical (m.getNoteNumber(), m.getFloatVelocity());
@@ -162,8 +166,10 @@ namespace dsp
             // The pedal is the arp's now: the synth lets go of what it was holding with it
             if (pedalDown)
                 output.addEvent (juce::MidiMessage::controllerEvent (1, 64, 0), 0);
+            // (once for every place a key is held from: that's how the synth counts them)
             for (auto& h : physical)
-                output.addEvent (juce::MidiMessage::noteOff (1, h.note), 0);
+                for (int i = 0; i < h.count; ++i)
+                    output.addEvent (juce::MidiMessage::noteOff (1, h.note), 0);
             playing = physical;
             running = false;
             wasOn = true;
@@ -257,6 +263,12 @@ namespace dsp
             {
                 pedalDown = false;
                 pedalUp (sample, p.arpHold);
+            }
+            else if (m.isResetAllControllers())
+            {
+                pedalDown = false;
+                pedalUp (sample, p.arpHold);
+                output.addEvent (m, sample); // (the synth's bend and mod wheel go back too)
             }
             else
                 output.addEvent (m, sample);

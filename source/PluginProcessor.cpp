@@ -51,6 +51,8 @@ struct PluginProcessor::Measurer : juce::Thread, juce::Timer
         juce::String name;
         int soundVersion = 0; // which sound was loaded when Random was pressed
         int serial = 0;
+        int tries = 0;
+        float tooQuietBy = 0.0f;
     };
 
     explicit Measurer (PluginProcessor& o) : juce::Thread ("Dinyth level meter"), owner (o)
@@ -121,7 +123,7 @@ struct PluginProcessor::Measurer : juce::Thread, juce::Timer
                 continue;
             }
             const auto wanted = isLatest (job); // a newer press makes this one pointless
-            const auto level = wanted ? measureWith (*meter, job.values) : 0.0f;
+            const auto level = wanted ? measureWith (*meter, job.values, job.tooQuietBy) : 0.0f;
             const juce::ScopedLock sl (lock);
             if (wanted)
                 done.push_back ({ std::move (job), level });
@@ -150,6 +152,7 @@ PluginProcessor::PluginProcessor() : PluginProcessor (MeterTag {})
         job.values = values;
         job.name = name;
         job.soundVersion = presets.getCurrentVersion();
+        job.tries = std::exchange (randomTry, 0);
         measurer->request (std::move (job));
     };
     measurer = std::make_unique<Measurer> (*this);
@@ -174,24 +177,35 @@ void PluginProcessor::applyMeasurements()
     {
         // A newer press of Random wins, and so does a preset (or project) loaded since
         if (measurer->isLatest (job) && job.soundVersion == presets.getCurrentVersion())
-            presets.applyMeasured (job.values, level, job.name);
+        {
+            // Too quiet to sit next to the others: roll again (a few times at most)
+            if (job.tooQuietBy > 4.0f && job.tries < 4)
+            {
+                randomTry = job.tries + 1;
+                presets.randomise();
+            }
+            else
+                presets.applyMeasured (job.values, level, job.name);
+        }
     }
 }
 
 void PluginProcessor::finishMeasuringForTests()
 {
     const auto giveUp = juce::Time::getMillisecondCounterHiRes() + 30000.0;
-    applyMeasurements();
-    while (! measurer->isIdle() && juce::Time::getMillisecondCounterHiRes() < giveUp)
+    while (juce::Time::getMillisecondCounterHiRes() < giveUp)
     {
+        const auto finished = measurer->isIdle();
+        applyMeasurements(); // (may start another one)
+        if (finished && measurer->isIdle())
+            break;
         juce::Thread::sleep (2);
-        applyMeasurements();
     }
-    applyMeasurements();
 }
 
-float PluginProcessor::measureWith (PluginProcessor& meter, const PresetManager::Values& values)
+float PluginProcessor::measureWith (PluginProcessor& meter, const PresetManager::Values& values, float& tooQuietBy)
 {
+    tooQuietBy = 0.0f;
     // Plays the test phrase through the private copy and works out the level that puts it at
     // the factory sounds' loudness, at 48 kHz like the factory sounds were (a lower rate would
     // miss the top octave, and with it some of a bright sound's peaks)
@@ -247,9 +261,12 @@ float PluginProcessor::measureWith (PluginProcessor& meter, const PresetManager:
     const auto loudestChord = play (chord, 6.3, { 2.0, 4.1 });
     const auto peak = std::max (loudestChord.getMagnitude (0, 0, loudestChord.getNumSamples()),
                                 loudestChord.getMagnitude (1, 0, loudestChord.getNumSamples()));
+    const auto wanted = level;
     if (peak > 1.0e-6f)
         level = std::min (level, startLevel + (LevelMeter::chordPeakDb - juce::Decibels::gainToDecibels (peak)));
-    return juce::jlimit (-30.0f, 24.0f, level);
+    level = juce::jlimit (-30.0f, 24.0f, level);
+    tooQuietBy = wanted - level;
+    return level;
 }
 
 PluginProcessor::~PluginProcessor()
@@ -490,7 +507,10 @@ void PluginProcessor::processPart (juce::AudioBuffer<float>& buffer, const juce:
     if (resumingFromBypass)
     {
         resumingFromBypass = false;
-        incoming.add (juce::MidiMessage::allSoundOff (1), 0); // for the arp's held keys
+        incoming.add (juce::MidiMessage::allSoundOff (1), 0); // for the arp's held keys...
+        incoming.add (juce::MidiMessage::controllerEvent (1, 121, 0), 0); // ...and its pedal
+        if (! audioToScreen.push ({ -1, 0.0f })) // and the lit keys
+            displayMissedNotes.store (true);
         engine.reset(); // the output was silent, so stopping at once can't click
         fx.forgetTails();
     }
@@ -538,16 +558,18 @@ void PluginProcessor::processPart (juce::AudioBuffer<float>& buffer, const juce:
         if (auto position = head->getPosition())
         {
             if (auto bpm = position->getBpm())
-                tempo.bpm = *bpm;
+                tempo.bpm = *bpm > 0.0 && dsp::isFiniteBits ((float) *bpm) ? juce::jlimit (1.0, 2000.0, *bpm) : 120.0;
             // Playing but no song position: there's nothing to lock to, so use our own clock
-            if (auto ppq = position->getPpqPosition())
+            // (or a position that isn't a number, or is further than any song goes)
+            const auto sane = [] (double beat) { return dsp::isFiniteBits ((float) beat) && std::abs (beat) < 1.0e9; };
+            if (auto ppq = position->getPpqPosition(); ppq && sane (*ppq))
             {
                 tempo.ppqAtBlockStart = *ppq + offset * tempo.bpm / 60.0 / getSampleRate();
                 tempo.isPlaying = position->getIsPlaying();
                 // The bar: its length from the time signature, and where the current one began
                 if (auto sig = position->getTimeSignature(); sig && sig->numerator > 0 && sig->denominator > 0)
                     tempo.beatsPerBar = sig->numerator * 4.0 / sig->denominator;
-                if (auto barStart = position->getPpqPositionOfLastBarStart())
+                if (auto barStart = position->getPpqPositionOfLastBarStart(); barStart && sane (*barStart))
                     tempo.barStartPpq = *barStart;
                 else
                     tempo.barStartPpq = std::floor (tempo.ppqAtBlockStart / tempo.beatsPerBar) * tempo.beatsPerBar;

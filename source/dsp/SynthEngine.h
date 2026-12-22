@@ -50,7 +50,7 @@ namespace dsp
         ChunkArray makeup;                    // ...and back down on the way out
         ChunkArray filterEnvOct, keyTrack, filterVelOct;
         ChunkArray tremolo, ampVel;
-        float pitchEnvSemis = 0.0f;
+        Ramp pitchEnvSemis;
         ChunkArray vintage;
         float vintageStart = 0.0f;
         float noiseScale = 1.4f;              // keeps the noise the same loudness at any sample rate
@@ -249,7 +249,7 @@ namespace dsp
         // Smoothed copies of the knobs that would click if they jumped. They follow the knob at
         // the same speed whatever the chunk length (so the buffer size never changes anything).
         Smoother sCutoff, sReso, sSaw, sPulse, sSub, sNoise, sWidth, sPwm, sDrive, sEnvAmt, sLfoFilter;
-        Smoother sLfoAmp, sAmpVel, sKeyTrack, sFilterVel, sVintage;
+        Smoother sLfoAmp, sPitchEnv, sVibrato, sAmpVel, sKeyTrack, sFilterVel, sVintage;
         float smoothPerSample = 0.0f, smoothChunk = 0.0f, bendPerSample = 0.0f;
         bool firstChunk = true, firstSlice = true;
 

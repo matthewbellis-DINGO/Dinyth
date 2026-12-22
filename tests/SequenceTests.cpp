@@ -2,6 +2,7 @@
 #include "ui/Controls.h"
 #include <catch2/catch_test_macros.hpp>
 #include <cstdio>
+#include <map>
 #include <set>
 
 // Bugs that only show up in a sequence of things: held until silent and then played again, the
@@ -364,4 +365,226 @@ TEST_CASE ("Click a knob's name and type a value", "[sequence][editor]")
     CHECK (type ("99999999", true) <= 20000.1f);              // as far as the knob goes
     plugin.presets.undo();
     CHECK (std::abs (value (plugin, Params::ID::cutoff) - 1200.0f) < 3.0f);
+}
+
+TEST_CASE ("A held key always sounds, and a key let go of never does", "[sequence][model]")
+{
+    // A small model of the player: how many places hold each key, and the pedal. Whatever happens
+    // (the same key twice, the pedal, Reset All Controllers, bypass, panic, arp and voice modes):
+    // - anything held is still sounding 0.2 s later, with as many voices as there are keys
+    // - with nothing held, everything ends
+    // A failure prints the shortest run of steps that shows it.
+    enum What { on, off, pedalDown, pedalUp, resetControllers, bypass, panic, arpOn, arpOff, poly, mono, legato, numWhats };
+    static const char* names[] = { "on", "off", "pedal down", "pedal up", "CC121", "bypass", "panic", "arp on", "arp off", "poly", "mono", "legato" };
+    struct Step { int what, note; };
+
+    auto check = [] (const std::vector<Step>& steps) -> juce::String {
+        Rig rig;
+        rig.set (Params::ID::aSustain, 0.9f);
+        rig.set (Params::ID::aRelease, 0.02f);
+        rig.set (Params::ID::sawLevel, 1.0f);
+        rig.set (Params::ID::arpGate, 0.9f);
+        rig.set (Params::ID::arpRate, 3.0f);
+        std::map<int, int> held;
+        std::set<int> kept; // by the pedal
+        bool pedal = false, arp = false;
+        int mode = 0;
+        for (auto s : steps)
+        {
+            switch (s.what)
+            {
+                case on: rig.on (s.note); ++held[s.note]; break;
+                case off:
+                    if (held.empty())
+                        break;
+                    {
+                        const auto it = std::next (held.begin(), s.note % (int) held.size());
+                        rig.off (it->first);
+                        if (--it->second == 0)
+                        {
+                            if (pedal)
+                                kept.insert (it->first);
+                            held.erase (it);
+                        }
+                    }
+                    break;
+                case pedalDown: rig.pedal (true); pedal = true; break;
+                case pedalUp: rig.pedal (false); pedal = false; kept.clear(); break;
+                case resetControllers: rig.midi.addEvent (juce::MidiMessage::controllerEvent (1, 121, 0), 0); pedal = false; kept.clear(); break;
+                case bypass:
+                    rig.run (0.05, true);
+                    for (auto& [n, count] : held) // let go of while nobody listened
+                        for (int i = 0; i < count; ++i)
+                            rig.off (n);
+                    if (pedal)
+                        rig.pedal (false);
+                    rig.run (0.05, true);
+                    held.clear();
+                    kept.clear();
+                    pedal = false;
+                    break;
+                case panic: rig.midi.addEvent (juce::MidiMessage::allNotesOff (1), 0); held.clear(); kept.clear(); break;
+                case arpOn: rig.set (Params::ID::arpOn, 1.0f); arp = true; break;
+                case arpOff: rig.set (Params::ID::arpOn, 0.0f); arp = false; break;
+                case poly: rig.set (Params::ID::voiceMode, 0.0f); mode = 0; break;
+                case mono: rig.set (Params::ID::voiceMode, 1.0f); mode = 1; break;
+                case legato: rig.set (Params::ID::voiceMode, 2.0f); mode = 2; break;
+                default: break;
+            }
+            // (which notes the pedal keeps through an arp or mode switch is a matter of taste)
+            if (s.what >= arpOn)
+                kept.clear();
+            rig.run (0.22);
+            const auto voices = rig.plugin.getActiveVoices();
+            float loudest = 0.0f; // over the last 0.15 s: more than a step of the arp
+            for (size_t i = rig.out.size() - 7200; i < rig.out.size(); ++i)
+                loudest = std::max (loudest, std::abs (rig.out[i]));
+            const auto wanted = held.empty() ? 0 : (arp || mode != 0) ? 1 : std::min (8, (int) held.size());
+            if (voices < wanted || (wanted > 0 && loudest < 0.01f))
+                return "a held key is silent (" + juce::String (voices) + " voices, wanted " + juce::String (wanted) + ")";
+            if (held.empty() && ! pedal && (voices > 0 || loudest > 1.0e-3f))
+                return "a note is stuck (" + juce::String (voices) + " voices)";
+        }
+        return {};
+    };
+
+    // Every sequence that ever went wrong, for good
+    const std::vector<std::vector<Step>> known {
+        { { on, 50 }, { on, 48 }, { legato, 0 } },                                          // went silent
+        { { on, 48 }, { on, 48 }, { arpOn, 0 }, { off, 0 }, { off, 0 } },                   // droned for ever
+        { { arpOn, 0 }, { pedalDown, 0 }, { bypass, 0 }, { on, 48 }, { off, 0 } },          // the arp latched
+        { { arpOn, 0 }, { pedalDown, 0 }, { resetControllers, 0 }, { on, 48 }, { off, 0 } }, // the arp latched
+        { { arpOn, 0 }, { on, 48 }, { on, 52 }, { arpOff, 0 } },                            // went silent
+    };
+    for (size_t i = 0; i < known.size(); ++i)
+    {
+        INFO ("known sequence " << i);
+        CHECK (check (known[i]).isEmpty());
+    }
+
+    juce::Random random (8221);
+    for (int run = 0; run < 250; ++run)
+    {
+        // Few keys, so the same one is often held twice; half the runs start with the arp on
+        std::vector<Step> steps;
+        const auto keys = random.nextBool() ? 3 : 12;
+        steps.push_back ({ random.nextBool() ? (int) arpOn : (int) poly, 0 });
+        for (int i = 0; i < 14; ++i)
+        {
+            const auto r = random.nextInt (100);
+            const auto what = r < 35 ? (int) on : r < 65 ? (int) off : r < 75 ? random.nextInt ({ (int) arpOn, (int) arpOff + 1 }) : random.nextInt ({ (int) pedalDown, (int) numWhats });
+            steps.push_back ({ what, what == on ? 48 + random.nextInt (keys) * 2 : random.nextInt (100) });
+        }
+        auto problem = check (steps);
+        if (problem.isEmpty())
+            continue;
+        // Shrink it: leave out any step that isn't needed to show the problem
+        for (size_t i = 0; i < steps.size();)
+        {
+            auto fewer = steps;
+            fewer.erase (fewer.begin() + (long) i);
+            const auto still = check (fewer);
+            if (still.isNotEmpty())
+            {
+                steps = fewer;
+                problem = still;
+            }
+            else
+                ++i;
+        }
+        juce::String story;
+        for (auto s : steps)
+            story << names[s.what] << (s.what <= off ? " " + juce::String (s.note) : juce::String()) << ", ";
+        FAIL_CHECK (problem << " after: " << story);
+        break;
+    }
+}
+
+TEST_CASE ("Bad tempo from the host is ignored", "[sequence]")
+{
+    struct Head : juce::AudioPlayHead
+    {
+        double bpm = 120.0, ppq = 0.0, bar = 0.0;
+        juce::Optional<PositionInfo> getPosition() const override
+        {
+            PositionInfo p;
+            p.setBpm (bpm);
+            p.setPpqPosition (ppq);
+            p.setPpqPositionOfLastBarStart (bar);
+            p.setIsPlaying (true);
+            return p;
+        }
+    };
+    const auto nan = std::numeric_limits<double>::quiet_NaN(), inf = std::numeric_limits<double>::infinity();
+    for (auto bad : { nan, inf, -inf, -5.0, 0.0, 1.0e300 })
+        for (int which = 0; which < 3; ++which)
+        {
+            Head head;
+            Rig rig;
+            rig.plugin.setPlayHead (&head);
+            for (auto id : { Params::ID::lfoSync, Params::ID::pumpOn, Params::ID::delayOn })
+                rig.set (id, 1.0f);
+            rig.set (Params::ID::lfoPitch, 0.3f);
+            rig.set (Params::ID::lfoFilter, 0.3f);
+            (which == 0 ? head.bpm : which == 1 ? head.ppq : head.bar) = bad;
+            rig.on (60);
+            rig.run (0.2);
+            head = Head();
+            rig.off (60);
+            rig.run (0.2);
+            rig.on (62);
+            rig.run (0.3);
+            CHECK (rig.plugin.getActiveVoices() >= 1);
+            CHECK (rig.buffer.getMagnitude (0, 256) > 0.001f);
+            CHECK (rig.buffer.getMagnitude (0, 256) <= 1.0f);
+            rig.plugin.setPlayHead (nullptr);
+        }
+}
+
+TEST_CASE ("No key stays lit after a bypass", "[sequence][editor]")
+{
+    Rig rig;
+    rig.on (60);
+    rig.run (0.05);
+    rig.plugin.updateKeyboardDisplay();
+    REQUIRE (rig.plugin.keyboardState.isNoteOn (1, 60));
+    rig.run (0.05, true);
+    rig.off (60);
+    rig.run (0.05, true);
+    rig.run (0.05);
+    rig.plugin.updateKeyboardDisplay();
+    CHECK_FALSE (rig.plugin.keyboardState.isNoteOn (1, 60));
+}
+
+TEST_CASE ("A long echo at an in-between delay time is as clean as a short one", "[sequence]")
+{
+    auto noise = [] (float samples) { // a 1 kHz sine through the line: what isn't that sine, in dB
+        dsp::DelayLine line;
+        line.setMaxSamples (400000);
+        std::vector<double> out;
+        const auto w = juce::MathConstants<double>::twoPi * 1000.0 / 48000.0;
+        for (int i = 0; i < 700000; ++i)
+        {
+            line.push ((float) std::sin (w * i));
+            if (i >= 500000)
+                out.push_back (line.read (samples));
+        }
+        double re = 0.0, im = 0.0, total = 0.0;
+        const auto n = out.size() / 48 * 48;
+        for (size_t i = 0; i < n; ++i)
+        {
+            re += out[i] * std::cos (w * (double) i);
+            im += out[i] * std::sin (w * (double) i);
+        }
+        re *= 2.0 / (double) n;
+        im *= 2.0 / (double) n;
+        for (size_t i = 0; i < n; ++i)
+        {
+            const auto rest = out[i] - re * std::cos (w * (double) i) - im * std::sin (w * (double) i);
+            total += rest * rest;
+        }
+        return 10.0 * std::log10 (total / (double) n / 0.5 + 1.0e-20);
+    };
+    CHECK (noise (48000.3f) < -100.0);
+    CHECK (noise (300.3f) < -100.0);
 }

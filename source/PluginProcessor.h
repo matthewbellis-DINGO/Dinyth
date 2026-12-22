@@ -90,7 +90,10 @@ private:
     struct MeterTag {};
     explicit PluginProcessor (MeterTag);
     struct Measurer;
-    static float measureWith (PluginProcessor& meter, const PresetManager::Values& values);
+    // The level that makes a sound as loud as the factory ones; `tooQuietBy`: how far under it
+    // still is (dB), if big chords leave no room to turn it up
+    static float measureWith (PluginProcessor& meter, const PresetManager::Values& values, float& tooQuietBy);
+    int randomTry = 0; // a Random sound that would come out too quiet is thrown away for another
     void applyMeasurements(); // on the screen's thread
 
     struct KeyEvent

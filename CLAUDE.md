@@ -64,8 +64,9 @@ ceiling 0.966). The oversampler and limiter delays are reported to the host as l
 - `source/dsp/SynthParts.h`: DCO (saw/pulse/sub, one phase; 4-sample B-spline BLEP corrections,
   `polyBlep4`, falling back to the 2-sample PolyBLEP only in wild pitch sweeps; a wave turned
   all the way down isn't worked out), the 4-pole TPT ladder
-  with a soft clipper in the feedback (all three clippers average what they take off between
-  samples, `softClipSmooth`: aliasing went from -63 to -74 dB), the Cytomic SVF (12 dB low/band/high), the analogue-style
+  with a soft clipper in the feedback (the clippers average what they take off between
+  samples, `softClipSmooth`, and with the filter drive up, what's over about 30 kHz is turned down
+  first, `soften`: the clipper would fold it back), the Cytomic SVF (12 dB low/band/high), the analogue-style
   ADSR (attack aims for 1.3; restarting never drops to 0), the pitch decay envelope.
 - `source/dsp/SynthEngine.cpp`: voices, note handling (Poly steals the quietest released note,
   then the oldest one only the pedal holds, then the oldest key, never the lowest
@@ -90,7 +91,8 @@ ceiling 0.966). The oversampler and limiter delays are reported to the host as l
   `LevelMeter::phrase()` at 48 kHz for the loudness, and an 8-note full-velocity chord three
   times (the notes' start points move its peak) for the headroom: the chord may peak at
   `LevelMeter::chordPeakDb` (-1.5 dB) at most; its 20 Hz timer applies the result): Random
-  arrives when it's measured (under a second), and is dropped if a preset or project was
+  arrives when it's measured (under a second; one that would be over 4 dB too quiet is rolled
+  again, up to 4 times), and is dropped if a preset or project was
   loaded since the press. Only loading a preset or Random sets the level: switching Voice mode
   or the arp never does (round 6 re-measured on those, which undid your own edits by up to
   24 dB; removed in round 7). A level from a file or project is checked
@@ -135,11 +137,12 @@ ceiling 0.966). The oversampler and limiter delays are reported to the host as l
   LFO and arp follow your first key). `QualityTests.cpp` ([quality]): tuning, a click score for
   ~50 note events and knob/switch moves, the fine click finder (`stepDb`: any step more than
   60 dB under the sound fails; a test proves it catches a -50 dB step), voice steals, stuck
-  notes, same sound at every sample rate and buffer size, aliasing (< -70 dB; about -74), CPU (best of 3,
+  notes, same sound at every sample rate and buffer size, aliasing (a grid of drive, resonance and pitch: about -75 dB plain, -60 at full drive and 70% resonance), CPU (best of 3,
   < 10% of a core here for the heaviest patch; a plain extra note is about 0.25%) and fading tails. `DINYTH_VERBOSE=1` prints per-preset numbers.
 - `SequenceTests.cpp` ([sequence]): bugs that need a sequence (held until silent then played again,
-  pedal plus stealing, bypass mid-note, undo, typed values), and [model]: 25 long random runs of
-  playing that check a few rules hold whatever happens.
+  pedal plus stealing, bypass mid-note, undo, typed values), and [model]: random playing against
+  a small model of the keys and pedal: a held key always sounds, a key let go of never does. It
+  shrinks a failure to the fewest steps; add each one it finds to `known`.
 - `ScreenshotTests.cpp` ([editor]): pages draw, two windows, closing the window with the Save
   box open (needs a screen: CI's sanitizer job runs the tests under Xvfb; skipped without one).
 - `StateTests.cpp` also checks every setting typed as text reads back the same, and
@@ -176,6 +179,9 @@ ceiling 0.966). The oversampler and limiter delays are reported to the host as l
   exactly the same (a test compares with and without sleep).
 - MIDI longer than 3 bytes (SysEx) is dropped on the way in: reading it as a MidiMessage
   would allocate.
+- The arp and the synth both count how many places hold a key: hand over every count (arp on, arp
+  off, Poly/Mono). Turning the arp off leaves the held chord playing.
+- Tempo and song position are checked on the way in, like the settings.
 - Bypass: 5 ms fade, then silence; coming back, voices stop at once (the output was silent), the arp lets go and
   the effects forget their tails.
 - A free voice starts from nothing, filter envelope included (`filterEnv.kill()` in

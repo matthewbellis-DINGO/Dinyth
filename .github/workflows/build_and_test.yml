@@ -270,10 +270,15 @@ jobs:
           name: ${{ env.ARTIFACT_NAME }}.pkg
           path: packaging/${{ env.ARTIFACT_NAME }}.pkg
 
+  # No release unless the sanitizers and the allocation counter pass as well
+  linux:
+    if: contains(github.ref, 'tags/v')
+    uses: ./.github/workflows/linux.yml
+
   release:
     if: contains(github.ref, 'tags/v')
     runs-on: ubuntu-latest
-    needs: build_and_test
+    needs: [build_and_test, linux]
     permissions:
       contents: write # to create the GitHub release and attach the installer
 
