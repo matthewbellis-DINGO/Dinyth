@@ -179,7 +179,7 @@ void PluginProcessor::applyMeasurements()
         // A newer press of Random wins, and so does a preset (or project) loaded since
         if (measurer->isLatest (job) && job.soundVersion == presets.getCurrentVersion())
         {
-            // Too quiet to sit next to the others: roll again (a few times at most)
+            // Too quiet (or too loud) to sit next to the others: roll again (a few times at most)
             if (job.tooQuietBy > 4.0f && job.tries < 4)
             {
                 randomTry = job.tries + 1;
@@ -255,16 +255,31 @@ float PluginProcessor::measureWith (PluginProcessor& meter, const PresetManager:
     if (loudness < -90.0)
         return startLevel; // silent (shouldn't happen): leave it alone
     auto level = startLevel + (float) (LevelMeter::targetDb - loudness);
-    // Drive and the tape use the level (it tells them how loud the sound is): measure again with it
-    for (int again = 0; again < 2; ++again)
+    // Drive and the tape use the level too (it tells them how loud the sound is), so with them on,
+    // a dB of level isn't quite a dB of loudness: look again, and learn how much it is
+    auto lastLevel = startLevel;
+    auto lastLoudness = (float) loudness;
+    auto best = level, bestMiss = 100.0f;
+    for (int again = 0; again < 5 && ! giveUp(); ++again)
     {
         startLevel = PresetManager::safeLevel (level);
         meter.presets.applyForMeasuring (values, startLevel);
-        const auto now = LevelMeter::loudestDb (play (LevelMeter::phrase(), 4.0), rate);
-        level = startLevel + (float) (LevelMeter::targetDb - now);
-        if (std::abs (level - startLevel) < 0.2f)
+        const auto now = (float) LevelMeter::loudestDb (play (LevelMeter::phrase(), 4.0), rate);
+        const auto miss = (float) LevelMeter::targetDb - now;
+        if (std::abs (miss) < std::abs (bestMiss))
+        {
+            best = startLevel;
+            bestMiss = miss;
+        }
+        if (std::abs (miss) < 0.25f)
             break;
+        const auto moved = startLevel - lastLevel;
+        const auto slope = std::abs (moved) > 0.05f ? juce::jlimit (0.25f, 1.0f, (now - lastLoudness) / moved) : 1.0f;
+        lastLevel = startLevel;
+        lastLoudness = now;
+        level = startLevel + miss / slope;
     }
+    level = best;
 
     // ...but never so loud that a full 8-note chord at full velocity needs the limiter. Each
     // note starts somewhere new in its wave, and how they line up changes the chord's peak, so
@@ -273,14 +288,26 @@ float PluginProcessor::measureWith (PluginProcessor& meter, const PresetManager:
     for (int take = 0; take < 3; ++take)
         for (int n = 0; n < 8; ++n)
             chord.push_back ({ take * 2.1, 2.0, 48 + n * 3, 1.0f });
-    const auto loudestChord = play (chord, 6.3, { 2.0, 4.1 });
-    const auto peak = std::max (loudestChord.getMagnitude (0, 0, loudestChord.getNumSamples()),
-                                loudestChord.getMagnitude (1, 0, loudestChord.getNumSamples()));
     const auto wanted = level;
-    if (peak > 1.0e-6f)
-        level = std::min (level, startLevel + (LevelMeter::chordPeakDb - juce::Decibels::gainToDecibels (peak)));
+    for (int again = 0; again < 4 && ! giveUp(); ++again)
+    {
+        startLevel = PresetManager::safeLevel (level);
+        meter.presets.applyForMeasuring (values, startLevel);
+        const auto loudestChord = play (chord, 6.3, { 2.0, 4.1 });
+        const auto peak = std::max (loudestChord.getMagnitude (0, 0, loudestChord.getNumSamples()),
+                                    loudestChord.getMagnitude (1, 0, loudestChord.getNumSamples()));
+        const auto over = juce::Decibels::gainToDecibels (peak) - LevelMeter::chordPeakDb;
+        // (the meter's own limiter may be holding the peak down: then it's over by more than it looks)
+        const auto held = meter.takeLimiterReductionDb();
+        if (over <= 0.05f && held <= 0.0f)
+            break;
+        // Lowering the level changes Drive a little, so look again
+        level = startLevel - std::max (over, 0.0f) - held;
+    }
     level = juce::jlimit (-30.0f, 24.0f, level);
     tooQuietBy = wanted - level;
+    if (std::abs (bestMiss) > 1.0f) // (it won't settle: driven so hard that the level hardly matters)
+        tooQuietBy = std::max (tooQuietBy, 10.0f);
     return level;
 }
 
