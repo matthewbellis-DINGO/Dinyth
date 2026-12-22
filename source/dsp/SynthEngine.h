@@ -1,5 +1,6 @@
 #pragma once
 
+#include <array>
 #include <juce_audio_basics/juce_audio_basics.h>
 #include <juce_dsp/juce_dsp.h>
 #include "EngineParams.h"
@@ -15,39 +16,62 @@ namespace dsp
         float start = 0.0f, step = 0.0f;
         float at (int i) const { return start + step * (float) (i + 1); }
         float end (int n) const { return at (n - 1); }
+        F4 four (int i) const { return F4 (start) + F4 (step) * F4 ((float) (i + 1), (float) (i + 2), (float) (i + 3), (float) (i + 4)); }
+        // Turned all the way down, for the whole chunk
+        bool isSilent (int n) const { return ! (start > 0.0f || end (n) > 0.0f); }
     };
 
-    // Settings worked out by the engine for one short chunk of audio, shared by every voice
+    // Room for one chunk, padded so four can always be written at once
+    struct ChunkArray
+    {
+        alignas (16) float data[maxChunk + 4];
+        operator float*() { return data; }
+        operator const float*() const { return data; }
+    };
+
+    // Settings worked out by the engine for one short chunk of audio, shared by every voice.
+    // The arrays hold one value per sample, so smoothed knobs change every sample.
     struct VoiceChunk
     {
         float sampleRate = 192000.0f;         // the voices run at 4x the host's rate
-        Ramp sawLevel, pulseLevel, subLevel, noiseLevel;
-        Ramp pulseWidth, pwmDepth;
+        ChunkArray sawLevel, pulseLevel, subLevel, noiseLevel;
+        bool sawOn = true, pulseOn = false, subOn = false, noiseOn = false; // false: turned all the way down
+        ChunkArray duty;                      // the pulse's width, PWM included
         int stack = 1;
         float detuneRatio[4] { 1.0f, 1.0f, 1.0f, 1.0f };
         float panLeft[4] { 0.707f, 0.707f, 0.707f, 0.707f };
         float panRight[4] { 0.707f, 0.707f, 0.707f, 0.707f };
         float stackGain = 1.0f;
-        float pitchOffset = 0.0f;             // semitones: octave and tune
-        Ramp cutoffOct;                       // log2 of the cutoff in Hz
+        ChunkArray pitch;                     // semitones: octave, tune, bend and vibrato
+        ChunkArray cutoffOct;                 // log2 of the cutoff in Hz, the LFO included
         int filterMode = 0;
-        Ramp ladderK, svfK, drive;
-        Ramp filterEnvOct, keyTrack, filterVelOct;
-        Ramp lfoFilterOct, lfoAmp;
-        Ramp ampVel;
+        ChunkArray ladderK, svfK;
+        ChunkArray ladderIn, svfIn;           // the filter drive, on the way in...
+        ChunkArray makeup;                    // ...and back down on the way out
+        ChunkArray filterEnvOct, keyTrack, filterVelOct;
+        ChunkArray tremolo, ampVel;
         float pitchEnvSemis = 0.0f;
-        Ramp vintage;
+        ChunkArray vintage;
+        float vintageStart = 0.0f;
         float noiseScale = 1.4f;              // keeps the noise the same loudness at any sample rate
+        float noiseToneG = 1.0f;              // the noise's gentle top-end roll-off
         float copyGainCoef = 0.0f;            // how fast stack copies fade in and out (per sample)
         float modeFadeStep = 0.0f;            // how fast a filter type switch crossfades (per sample)
         float wanderCoef = 0.0f;              // how fast the analogue wander moves (per sample)
         float velocityCoef = 0.0f;            // how fast a new velocity takes over on a sounding voice
         float fastReleaseCoef = 0.0f;         // for All Sound Off: a quick fade instead of a hard cut
         float glideCoef = 0.0f;               // 0 = jump straight to the new note
-        const float* lfo = nullptr;           // per sample, -1 to 1
-        const float* pitchMod = nullptr;      // per sample, semitones (bend and vibrato)
         Envelope ampTemplate, filterTemplate; // envelope times (only the coefficients are copied)
         float pitchEnvCoef = 0.0f;
+    };
+
+    // One voice's part-finished chunk, between the oscillators and the filters
+    struct VoiceWork
+    {
+        ChunkArray left, right;                    // into the filters
+        ChunkArray ladderG, ladderSolve, svfG, svfSolve;
+        ChunkArray amp;                            // envelope, velocity, tremolo and drive makeup
+        ChunkArray ladderOut[2], low[2], band[2], high[2];
     };
 
     // One note being played
@@ -79,8 +103,12 @@ namespace dsp
         float level() const { return (float) ampEnv.level; }
         float currentPitch() const { return pitch; }
 
-        // Adds samples [from, numSamples) of this chunk
-        void render (float* left, float* right, int numSamples, const VoiceChunk& chunk, int from = 0);
+        // Samples [from, numSamples) of a chunk, in three steps, so that the filters (the slow
+        // part) can run on every voice at once in the middle. Each voice comes out exactly the
+        // same whichever voices it shares the filters with.
+        void renderSources (int numSamples, const VoiceChunk& chunk, VoiceWork& work, int from = 0);
+        void addFilterLanes (VoiceWork& work, FilterLane* ladders, int& ladderCount, FilterLane* svfs, int& svfCount);
+        void finish (float* left, float* right, int numSamples, const VoiceChunk& chunk, const VoiceWork& work, int from = 0);
 
         int note = -1;
         bool keyDown = false;    // the key is still held
@@ -89,8 +117,6 @@ namespace dsp
         int keyCount = 0;        // the same key held from two places (keyboard + clip) counts twice
 
     private:
-        static float fastTan (float x);
-
         DcoOscillator osc[4];
         LadderFilter ladder[2];
         SvfFilter svf[2];
@@ -103,7 +129,7 @@ namespace dsp
         float velocity = 1.0f;
         // Velocity glides over 3 ms when a sounding voice is retriggered at a new velocity
         // (mono, a repeated note, a steal), so the level and brightness never jump
-        float velocityCurve = 1.0f, velocityNow = 1.0f;
+        float velocityCurve = 1.0f, velocityNow = 1.0f, velocityCurveTarget = 1.0f;
         float pitch = 60.0f, targetPitch = 60.0f;
         float driftPitch = 0.0f, driftCutoff = 0.0f;
         float copyDrift[4] {};
@@ -119,6 +145,7 @@ namespace dsp
         int filterMode = -1, fadeFromMode = 0;
         float modeFade = 1.0f;
         bool fastFade = false;
+        bool ladderRuns = true, svfRuns = false; // which filters this chunk needs
 
         // A steal in progress: the old note fading, and the note waiting to start
         int stealLeft = 0, stealLength = 1;
@@ -155,6 +182,7 @@ namespace dsp
     private:
         void processSlice (int start, int numSamples, const juce::MidiBuffer& midi, const EngineParams& params, bool lastSlice);
         void renderVoices (int osStart, int osEnd, const EngineParams& params);
+        void renderTogether (Voice* const* list, int count, float* left, float* right, int length, int from);
         void prepareChunk (const EngineParams& params, int osPosition, int length);
         void handleMidi (const juce::MidiMessage& message, const EngineParams& params);
         void noteOn (int note, float velocity, const EngineParams& params);
@@ -227,8 +255,11 @@ namespace dsp
         juce::AudioBuffer<float> mix;
         float* osLeft = nullptr;
         float* osRight = nullptr;
-        std::vector<float> lfoBuffer, pitchModBuffer;
+        ChunkArray lfoBuffer;
         VoiceChunk chunk;
+        std::array<float, 13> chunkSettings {}; // the knobs the slower sums in `chunk` were done for
+        bool chunkSettingsKnown = false;
+        VoiceWork voiceWork[voiceSlots];
 
         // The global high-pass filter and the drive (both run at the high rate). Their cutoffs
         // glide sample by sample and the filters are retuned every 16 samples.

@@ -1,12 +1,14 @@
 name: Linux
 
-# Two more ways to run the whole test suite, on Linux with GCC:
+# Three more ways to run the whole test suite, on Linux with GCC:
 # - Release: the allocation counter sees malloc/realloc/calloc here as well as new (on
 #   Windows it can only see new), so a buffer growing on the audio thread is caught.
 # - AddressSanitizer + UndefinedBehaviorSanitizer: reads past the end of a buffer, use after
 #   free, overflow and other undefined behaviour that a normal build can get away with until
 #   the day it crashes in someone's DAW. (The allocation counter is off there: the sanitizers
 #   bring their own malloc. CPU timing tests are skipped: sanitizers make everything slower.)
+# - ThreadSanitizer: a real audio thread plays while the message thread loads presets, saves
+#   and draws. Any memory both touch without a lock or an atomic is reported.
 
 on:
   workflow_dispatch:
@@ -128,6 +130,66 @@ jobs:
           for f in configure.log build.log test.log; do
             [ -f "$f" ] || continue
             grep -E -A3 "error:|ERROR|FAILED|runtime error|AddressSanitizer|SUMMARY|test cases:" "$f" | head -60 | while IFS= read -r line; do
+              echo "::error title=$f::$line"
+            done
+          done
+          exit 0
+
+  threads:
+    if: github.event_name != 'pull_request' || github.event.pull_request.head.repo.full_name != github.event.pull_request.base.repo.full_name
+    name: Linux TSan (thread safety)
+    runs-on: ubuntu-24.04
+    timeout-minutes: 90
+    env:
+      TSAN_OPTIONS: halt_on_error=1:history_size=4
+    steps:
+      - name: Install JUCE's Linux deps
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y ninja-build libasound2-dev libx11-dev libxi-dev libxinerama-dev libxext-dev \
+            libxcursor-dev libxrandr-dev libxrender-dev libxcomposite-dev libfreetype6-dev libfontconfig1-dev \
+            libglu1-mesa-dev mesa-common-dev xvfb
+
+      - name: Checkout code
+        uses: actions/checkout@v7
+        with:
+          submodules: recursive
+
+      - name: Cache the build
+        uses: mozilla-actions/sccache-action@v0.0.11
+
+      - name: Configure
+        env:
+          SCCACHE_GHA_ENABLED: true
+        run: |
+          FLAGS="-fsanitize=thread -fno-omit-frame-pointer -g1"
+          cmake -B Builds -G Ninja -DCMAKE_BUILD_TYPE=Release \
+            -DCMAKE_C_COMPILER_LAUNCHER=sccache -DCMAKE_CXX_COMPILER_LAUNCHER=sccache \
+            -DCMAKE_C_FLAGS="$FLAGS" -DCMAKE_CXX_FLAGS="$FLAGS" \
+            -DCMAKE_EXE_LINKER_FLAGS="-fsanitize=thread" \
+            -DCMAKE_SHARED_LINKER_FLAGS="-fsanitize=thread" \
+            -DCMAKE_MODULE_LINKER_FLAGS="-fsanitize=thread" . 2>&1 | tee configure.log
+
+      - name: Build the tests
+        env:
+          SCCACHE_GHA_ENABLED: true
+        run: cmake --build Builds --target Tests 2>&1 | tee build.log
+
+      - name: Play on one thread while the screen works on another
+        working-directory: Builds
+        # (The other tests run on one thread, where there's nothing for TSan to find.
+        # setarch -R: TSan can't cope with the runner's memory layout randomisation)
+        run: |
+          set -o pipefail
+          setarch -R xvfb-run -a ./Tests "[threads]" 2>&1 | tee ../test.log
+
+      - name: Show errors
+        if: failure()
+        run: |
+          set +e +o pipefail
+          for f in configure.log build.log test.log; do
+            [ -f "$f" ] || continue
+            grep -E -A3 "error:|ERROR|FAILED|runtime error|ThreadSanitizer|SUMMARY|test cases:" "$f" | head -60 | while IFS= read -r line; do
               echo "::error title=$f::$line"
             done
           done

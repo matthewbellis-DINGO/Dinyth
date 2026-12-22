@@ -304,12 +304,11 @@ void PluginProcessor::prepareToPlay (double sampleRate, int samplesPerBlock)
     engine.prepare (sampleRate, samplesPerBlock);
     arp.prepare (sampleRate);
     fx.prepare (sampleRate, samplesPerBlock);
-    // Room for blocks bigger than promised (some hosts do that), so the audio thread never allocates
-    work.setSize (2, std::max (samplesPerBlock, 8192));
-    pendingMidi.ensureSize (32768);
-    pendingMidi.clear();
-    incoming.ensureSize (32768);
-    incoming.clear();
+    // Room for blocks bigger than promised (some hosts do that): even bigger ones are split up,
+    // so the audio thread never allocates
+    work.setSize (2, biggestPart);
+    pendingMidi.prepare();
+    incoming.prepare();
     keyboardState.reset();
     quietSamples = 0;
     sleeping = false;
@@ -425,20 +424,52 @@ void PluginProcessor::readParams (EngineParams& p) const
     p.masterVolumeDb = r.get (masterVolume);
 }
 
+void PluginProcessor::MidiStore::add (const juce::uint8* data, int numBytes, int position)
+{
+    // (SysEx and other long messages are skipped everywhere: Dinyth doesn't use them, and
+    // reading one as a MidiMessage would allocate memory on the audio thread)
+    if (numBytes > 3 || numBytes < 1)
+        return;
+    const auto kind = data[0] & 0xf0;
+    const auto letsGo = kind == 0x80 || (numBytes == 3 && ((kind == 0x90 && data[2] == 0) || (kind == 0xb0 && data[1] >= 64 && data[2] < 64)
+                                                          || (kind == 0xb0 && data[1] >= 120)));
+    if (count >= capacity - (letsGo ? 0 : keptForNoteOffs))
+    {
+        overflowed = overflowed || letsGo;
+        return;
+    }
+    buffer.addEvent (data, numBytes, position);
+    ++count;
+}
+
 void PluginProcessor::processBlock (juce::AudioBuffer<float>& buffer, juce::MidiBuffer& midi)
+{
+    const auto total = buffer.getNumSamples();
+    if (total <= biggestPart)
+        processPart (buffer, midi, 0, true);
+    else
+        for (int start = 0; start < total; start += biggestPart)
+        {
+            const auto length = std::min (biggestPart, total - start);
+            float* channels[2] = { buffer.getWritePointer (0, start), buffer.getNumChannels() > 1 ? buffer.getWritePointer (1, start) : nullptr };
+            juce::AudioBuffer<float> part (channels, std::min (2, buffer.getNumChannels()), length);
+            processPart (part, midi, start, start + length >= total);
+        }
+    midi.clear();
+}
+
+// `offset`: where this part starts in the host's block (its MIDI and song position are for the
+// whole block)
+void PluginProcessor::processPart (juce::AudioBuffer<float>& buffer, const juce::MidiBuffer& midi, int offset, bool lastPart)
 {
     juce::ScopedNoDenormals noDenormals;
     const auto numSamples = buffer.getNumSamples();
 
     // A block with no samples can still carry notes: keep them for the next block
-    // (SysEx and other long messages are skipped everywhere: Dinyth doesn't use them, and
-    // reading one as a MidiMessage would allocate memory on the audio thread)
     if (numSamples == 0)
     {
         for (const auto metadata : midi)
-            if (metadata.numBytes <= 3)
-                pendingMidi.addEvent (metadata.data, metadata.numBytes, 0);
-        midi.clear();
+            pendingMidi.add (metadata.data, metadata.numBytes, 0);
         return;
     }
 
@@ -449,32 +480,33 @@ void PluginProcessor::processBlock (juce::AudioBuffer<float>& buffer, juce::Midi
     if (resumingFromBypass)
     {
         resumingFromBypass = false;
-        incoming.addEvent (juce::MidiMessage::allSoundOff (1), 0); // for the arp's held keys
+        incoming.add (juce::MidiMessage::allSoundOff (1), 0); // for the arp's held keys
         engine.reset(); // the output was silent, so stopping at once can't click
         fx.forgetTails();
     }
-    for (const auto metadata : pendingMidi)
-        incoming.addEvent (metadata.data, metadata.numBytes, 0);
+    for (const auto metadata : pendingMidi.buffer)
+        incoming.add (metadata.data, metadata.numBytes, 0);
+    incoming.overflowed = incoming.overflowed || pendingMidi.overflowed;
     pendingMidi.clear();
-    for (const auto metadata : midi)
-        if (metadata.numBytes <= 3)
-            incoming.addEvent (metadata.data, metadata.numBytes, metadata.samplePosition);
 
     // The on-screen keyboard's notes join in (from a lock-free queue: never wait for the
     // screen), and the host's notes go the other way to light up the keys
     screenToAudio.popAll ([this] (const KeyEvent& e) {
-        incoming.addEvent (e.velocity > 0.0f ? juce::MidiMessage::noteOn (1, e.note, e.velocity) : juce::MidiMessage::noteOff (1, e.note), 0);
+        incoming.add (e.velocity > 0.0f ? juce::MidiMessage::noteOn (1, e.note, e.velocity) : juce::MidiMessage::noteOff (1, e.note), 0);
     });
     for (const auto metadata : midi)
     {
-        if (metadata.numBytes > 3)
+        const auto position = metadata.samplePosition - offset;
+        if (metadata.numBytes > 3 || (position < 0 && offset > 0) || (position >= numSamples && ! lastPart))
             continue;
+        incoming.add (metadata.data, metadata.numBytes, position);
         const auto m = metadata.getMessage();
         if (m.isNoteOnOrOff() && ! audioToScreen.push ({ m.getNoteNumber(), m.isNoteOn() ? m.getFloatVelocity() : 0.0f }))
             displayMissedNotes.store (true);
         else if ((m.isAllNotesOff() || m.isAllSoundOff()) && ! audioToScreen.push ({ -1, 0.0f }))
             displayMissedNotes.store (true);
     }
+    incoming.finish (numSamples);
 
     // Read the settings all at once. While a preset is being applied (on the screen's thread),
     // keep last block's settings, so a block never hears half the old preset and half the new.
@@ -500,7 +532,7 @@ void PluginProcessor::processBlock (juce::AudioBuffer<float>& buffer, juce::Midi
             // Playing but no song position: there's nothing to lock to, so use our own clock
             if (auto ppq = position->getPpqPosition())
             {
-                tempo.ppqAtBlockStart = *ppq;
+                tempo.ppqAtBlockStart = *ppq + offset * tempo.bpm / 60.0 / getSampleRate();
                 tempo.isPlaying = position->getIsPlaying();
                 // The bar: its length from the time signature, and where the current one began
                 if (auto sig = position->getTimeSignature(); sig && sig->numerator > 0 && sig->denominator > 0)
@@ -509,8 +541,11 @@ void PluginProcessor::processBlock (juce::AudioBuffer<float>& buffer, juce::Midi
                     tempo.barStartPpq = *barStart;
                 else
                     tempo.barStartPpq = std::floor (tempo.ppqAtBlockStart / tempo.beatsPerBar) * tempo.beatsPerBar;
+                // (further into a very big block, a new bar may have begun since)
+                const auto barsSince = offset > 0 ? std::max (0.0, std::floor ((tempo.ppqAtBlockStart - tempo.barStartPpq) / tempo.beatsPerBar + 1.0e-9)) : 0.0;
+                tempo.barStartPpq += barsSince * tempo.beatsPerBar;
                 if (auto bars = position->getBarCount())
-                    tempo.barCount = *bars;
+                    tempo.barCount = *bars + (long long) barsSince;
                 else
                 {
                     // No bar number (VST3 never gives one): count the bars ourselves as they go
@@ -536,7 +571,7 @@ void PluginProcessor::processBlock (juce::AudioBuffer<float>& buffer, juce::Midi
     {
         if (hostWasPlaying)
             internalPpq = hostPpqEnd;
-        for (const auto metadata : incoming)
+        for (const auto metadata : incoming.buffer)
             if (metadata.getMessage().isNoteOn())
             {
                 const auto nothingHeld = ! arp.anyKeyDown() && ! arp.isRunning();
@@ -558,11 +593,8 @@ void PluginProcessor::processBlock (juce::AudioBuffer<float>& buffer, juce::Midi
     tempo.hasOwnClock = true;
     internalPpq += numSamples * beatsPerSample;
 
-    if (work.getNumSamples() < numSamples)
-        work.setSize (2, numSamples, false, false, true);
-
     params.arpWasRunning = arp.isRunning();
-    const auto& notes = arp.process (incoming, numSamples, params, tempo);
+    const auto& notes = arp.process (incoming.buffer, numSamples, params, tempo);
 
     // Nothing playing, nothing coming in, and every tail long gone: skip the work
     // (the delay and reverb must be empty too: slow echoes can be seconds apart)
@@ -582,7 +614,6 @@ void PluginProcessor::processBlock (juce::AudioBuffer<float>& buffer, juce::Midi
         }
         activeVoices.store (0);
         sleeping = true;
-        midi.clear();
         return;
     }
     if (sleeping)
@@ -627,8 +658,6 @@ void PluginProcessor::processBlock (juce::AudioBuffer<float>& buffer, juce::Midi
     activeVoices.store (engine.activeVoiceCount());
     lfoFade.store (engine.lfoFade());
     limiterReductionDb.store (std::max (limiterReductionDb.load(), fx.takeLimiterReductionDb()));
-
-    midi.clear();
 }
 
 void PluginProcessor::KeyboardListener::handleNoteOn (juce::MidiKeyboardState*, int, int note, float velocity)

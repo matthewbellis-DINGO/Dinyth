@@ -1,10 +1,15 @@
 #pragma once
 
 #include "DspHelpers.h"
+#include "Simd.h"
 
 // The parts a voice is made of: the oscillator, the filters and the envelopes.
 namespace dsp
 {
+    // Everything below works on a short run of samples at a time (a chunk: 64 or fewer), four at
+    // once. Buffers are padded to a multiple of four; whatever lands in the padding is ignored.
+    inline constexpr int maxChunk = 64;
+
     // One Juno-style oscillator: a sawtooth, a pulse and a square one octave down (the sub),
     // all locked to one phase so they stay in tune with each other.
     struct DcoOscillator
@@ -17,52 +22,132 @@ namespace dsp
             subPhase = startPhase * 0.5f;
         }
 
-        // dt: phase step per sample (frequency / sample rate). duty: the pulse's high part (0.05 to 0.5).
-        // (wantPulse, wantSub: false skips working out a wave that's turned all the way down)
-        void process (float dt, float duty, float& saw, float& pulse, float& sub, bool wantPulse = true, bool wantSub = true)
+        // The three waves at one point, jumps smoothed. The 4-sample correction while the jumps
+        // are far enough apart (always, for notes: it only gives way during a wild pitch sweep);
+        // the 2-sample one otherwise.
+        static float blep (float t, float dt) { return dt <= 0.25f ? polyBlep4 (t, dt) : polyBlep (t, dt); }
+        static float sawAt (float t, float dt) { return 2.0f * t - 1.0f - blep (t, dt); }
+        static float pulseAt (float t, float dt, float duty)
         {
-            dt = std::min (dt, 0.45f);
-            // The 4-sample correction while the jumps are far enough apart (always, for notes:
-            // it only gives way during a wild pitch sweep); the 2-sample one otherwise
-            auto blep = [] (float t, float step) { return step <= 0.25f ? polyBlep4 (t, step) : polyBlep (t, step); };
+            auto fallAt = t - duty;
+            if (fallAt < 0.0f)
+                fallAt += 1.0f;
             // (the pulse's two jumps can come closer than the saw's: a thin pulse at a high note)
-            const auto pulseStep = dt / std::max (std::min (duty, 1.0f - duty), 1.0e-3f) * 0.5f;
-
-            saw = 2.0f * phase - 1.0f - blep (phase, dt);
-
-            pulse = 0.0f;
-            if (wantPulse)
-            {
-                auto fallAt = phase - duty;
-                if (fallAt < 0.0f)
-                    fallAt += 1.0f;
-                auto p = phase < duty ? 1.0f : -1.0f;
-                if (pulseStep <= 0.25f)
-                    p += polyBlep4 (phase, dt) - polyBlep4 (fallAt, dt);
-                else
-                    p += polyBlep (phase, dt) - polyBlep (fallAt, dt);
-                pulse = p - (2.0f * duty - 1.0f); // take out the offset a thin pulse has
-            }
-
-            const auto halfDt = dt * 0.5f;
-            sub = 0.0f;
-            if (wantSub)
-            {
-                auto s = subPhase < 0.5f ? 1.0f : -1.0f;
-                auto subFall = subPhase - 0.5f;
-                if (subFall < 0.0f)
-                    subFall += 1.0f;
-                s += blep (subPhase, halfDt) - blep (subFall, halfDt);
-                sub = s;
-            }
-
-            phase += dt;
-            if (phase >= 1.0f)
-                phase -= 1.0f;
-            subPhase += halfDt;
-            if (subPhase >= 1.0f)
-                subPhase -= 1.0f;
+            const auto step = dt / std::max (std::min (duty, 1.0f - duty), 1.0e-3f) * 0.5f;
+            const auto edges = step <= 0.25f ? polyBlep4 (t, dt) - polyBlep4 (fallAt, dt) : polyBlep (t, dt) - polyBlep (fallAt, dt);
+            return (t < duty ? 1.0f : -1.0f) + edges - (2.0f * duty - 1.0f); // take out the offset a thin pulse has
         }
+        static float squareAt (float t, float dt)
+        {
+            auto fallAt = t - 0.5f;
+            if (fallAt < 0.0f)
+                fallAt += 1.0f;
+            return (t < 0.5f ? 1.0f : -1.0f) + blep (t, dt) - blep (fallAt, dt);
+        }
+
+        // Adds samples [from, n). dt: phase step per sample (frequency / sample rate), times
+        // `ratio`. duty: the pulse's high part (0.05 to 0.5). Null levels: that wave is turned
+        // all the way down, so it isn't worked out. A jump only touches the 2 samples each side
+        // of it: most groups of four are straight lines, and only the rest go the careful way.
+        void render (int from, int n, const float* dt, float ratio, const float* duty,
+                     const float* sawLevel, const float* pulseLevel, const float* subLevel,
+                     const float* gainLeft, const float* gainRight, float* left, float* right, float* low)
+        {
+            for (int i = from; i < n; i += 4)
+            {
+                const auto d = min (F4::load (dt + i) * F4 (ratio), F4 (0.45f));
+                float total;
+                const auto steps = runningSum (d, total);
+                const auto used = n - i; // the last group can be a short one
+
+                const auto t = wrapped (phase, steps, total, used);
+                const auto reach = d + d;
+                auto tone = F4 (0.0f);
+                const auto nearWrap = lessMask (t, reach) | lessMask (F4 (1.0f) - reach, t);
+                if (sawLevel != nullptr)
+                {
+                    auto saw = t + t - F4 (1.0f);
+                    if (nearWrap != 0)
+                        saw = fix (saw, nearWrap, t, d, d, [] (float x, float step, float) { return sawAt (x, step); });
+                    tone = saw * F4::load (sawLevel + i);
+                }
+                if (pulseLevel != nullptr)
+                {
+                    const auto width = F4::load (duty + i);
+                    auto pulse = selectLess (t, width, F4 (1.0f), F4 (-1.0f)) - (width + width - F4 (1.0f));
+                    const auto toFall = t - width; // (the wrap covers a fall just before or after it)
+                    const auto nearFall = lessMask (toFall, reach) & lessMask (F4 (0.0f) - reach, toFall);
+                    if ((nearWrap | nearFall) != 0)
+                        pulse = fix (pulse, nearWrap | nearFall, t, d, width, [] (float x, float step, float w) { return pulseAt (x, step, w); });
+                    tone += pulse * F4::load (pulseLevel + i);
+                }
+                (F4::load (left + i) + tone * F4::load (gainLeft + i)).store (left + i);
+                if (right != nullptr)
+                    (F4::load (right + i) + tone * F4::load (gainRight + i)).store (right + i);
+
+                if (low != nullptr) // the first copy carries the sub (its phase moves on even when it's silent)
+                {
+                    const auto half = F4 (0.5f);
+                    const auto st = wrapped (subPhase, steps * half, total * 0.5f, used);
+                    if (subLevel != nullptr)
+                    {
+                        auto square = selectLess (st, half, F4 (1.0f), F4 (-1.0f));
+                        const auto toFall = st - half;
+                        const auto near = lessMask (st, d) | lessMask (F4 (1.0f) - d, st)
+                                          | (lessMask (toFall, d) & lessMask (F4 (0.0f) - d, toFall));
+                        if (near != 0)
+                            square = fix (square, near, st, d * half, d, [] (float x, float step, float) { return squareAt (x, step); });
+                        (F4::load (low + i) + square * F4::load (subLevel + i)).store (low + i);
+                    }
+                }
+            }
+        }
+
+    private:
+        // The next four phases, and `phase` moved on by however many of them are used
+        static F4 wrapped (float& phase, F4 steps, float total, int used)
+        {
+            const auto raw = F4 (phase) + steps;
+            if (used >= 4)
+                phase += total;
+            else
+            {
+                float each[4];
+                raw.store (each);
+                phase = each[used];
+            }
+            phase -= (float) (int) phase;
+            return raw - wholePart (raw);
+        }
+
+        // Works the marked samples out again, one at a time
+        template <typename Wave>
+        static F4 fix (F4 wave, int which, F4 t, F4 dt, F4 extra, Wave exact)
+        {
+            float w[4], ts[4], dts[4], extras[4];
+            wave.store (w);
+            t.store (ts);
+            dt.store (dts);
+            extra.store (extras);
+            for (int j = 0; j < 4; ++j)
+                if ((which >> j & 1) != 0)
+                    w[j] = exact (ts[j], dts[j], extras[j]);
+            return F4::load (w);
+        }
+    };
+
+    // The filters run last, on every voice at once: each step of a filter has to wait for the one
+    // before it, so one voice can't go any faster, but eight can share the same wait. A lane is one
+    // side (left or right) of one voice.
+    struct FilterLane
+    {
+        const float* in = nullptr;
+        const float* g = nullptr;     // Ladder: g / (1 + g). SVF: g. (g: tan (pi * cutoff / sampleRate))
+        const float* solve = nullptr; // Ladder: 1 / (1 + k * G^4). SVF: 1 / (1 + g * (g + k)).
+        float* state = nullptr;
+        float* out = nullptr;         // Ladder and SVF low
+        float* band = nullptr;        // SVF only
+        float* high = nullptr;
     };
 
     // The warm 4-pole (24 dB) ladder filter, the kind in the Juno and the Moog. Built from four
@@ -71,71 +156,20 @@ namespace dsp
     struct LadderFilter
     {
         float s[4] {};
-
         void reset() { s[0] = s[1] = s[2] = s[3] = 0.0f; }
 
-        // g: tan(pi * cutoff / sampleRate). k: resonance, 0 to 4 (4 = self-oscillation). drive: 1 up.
-        // makeup: 1 / sqrt (drive), worked out once for both sides.
-        float process (float x, float g, float k, float drive, float makeup)
-        {
-            const auto b = 1.0f / (1.0f + g);
-            const auto G = g * b;
-            const auto G2 = G * G;
-            const auto S = b * (G2 * G * s[0] + G2 * s[1] + G * s[2] + s[3]);
-            const auto G4 = G2 * G2;
-
-            // Lost bass at high resonance is partly given back, so the sound doesn't thin out
-            const auto input = x * drive * (1.0f + 0.45f * k);
-            auto u = softClip ((input - k * S) / (1.0f + k * G4));
-
-            for (auto& state : s)
-            {
-                const auto v = (u - state) * G;
-                const auto y = v + state;
-                state = y + v;
-                u = y;
-            }
-            return u * makeup;
-        }
-        float process (float x, float g, float k, float drive) { return process (x, g, k, drive, 1.0f / std::sqrt (drive)); }
+        // Per sample: k: resonance, 0 to 4 (4 = self-oscillation). drive: gain on the way in.
+        static void process (const FilterLane* lanes, int count, const float* k, const float* drive, int from, int n);
     };
 
-    // A 2-pole state-variable filter (Andrew Simper / Cytomic's design): low, band or high.
+    // A 2-pole state-variable filter (Andrew Simper / Cytomic's design): low, band and high.
     struct SvfFilter
     {
-        float ic1 = 0.0f, ic2 = 0.0f;
+        float ic[2] {};
+        void reset() { ic[0] = ic[1] = 0.0f; }
 
-        void reset() { ic1 = ic2 = 0.0f; }
-
-        // All three outputs from one step: low, band and high. k = 1 / Q.
-        void processAll (float x, float g, float k, float drive, float& low, float& band, float& high)
-        {
-            processAll (x, g, k, drive, 1.0f / std::sqrt (drive), low, band, high);
-        }
-        void processAll (float x, float g, float k, float drive, float makeup, float& low, float& band, float& high)
-        {
-            const auto v0 = softClip (x * drive * 0.7f) / 0.7f;
-            const auto a1 = 1.0f / (1.0f + g * (g + k));
-            const auto a2 = g * a1;
-            const auto a3 = g * a2;
-            const auto v3 = v0 - ic2;
-            const auto v1 = a1 * ic1 + a2 * v3;
-            const auto v2 = ic2 + a2 * ic1 + a3 * v3;
-            ic1 = 2.0f * v1 - ic1;
-            ic2 = 2.0f * v2 - ic2;
-
-            low = v2 * makeup;
-            band = v1 * std::max (k, 0.25f) * 1.5f * makeup; // band: keep the peak level steady as Q changes
-            high = (v0 - k * v1 - v2) * makeup;
-        }
-
-        // mode: 0 low, 1 band, 2 high
-        float process (float x, float g, float k, float drive, int mode)
-        {
-            float low, band, high;
-            processAll (x, g, k, drive, low, band, high);
-            return mode == 0 ? low : mode == 1 ? band : high;
-        }
+        // Per sample: k: 1 / Q. drive: gain on the way in, before its own soft clipper.
+        static void process (const FilterLane* lanes, int count, const float* k, const float* drive, int from, int n);
     };
 
     // An analogue-style ADSR: the attack curves like a charging capacitor, decay and release
@@ -205,6 +239,20 @@ namespace dsp
             }
             return (float) level;
         }
+
+        // Samples [from, n) at once. A held note that has settled costs nothing to work out.
+        void render (float* out, int from, int n)
+        {
+            if (stage == Stage::decay && sustain >= 0.0001 && std::abs (level - sustain) < 1.0e-9)
+                level = sustain;
+            if (stage == Stage::idle || (stage == Stage::decay && level == sustain))
+            {
+                std::fill (out + from, out + n, (float) level);
+                return;
+            }
+            for (int i = from; i < n; ++i)
+                out[i] = process();
+        }
     };
 
     // The pitch envelope: jumps to 1 at the start of a note and falls back to 0
@@ -217,6 +265,17 @@ namespace dsp
         {
             level *= coef;
             return level;
+        }
+        void render (float* out, int from, int n)
+        {
+            if (level < 1.0e-7f) // long finished
+            {
+                level = 0.0f;
+                std::fill (out + from, out + n, 0.0f);
+                return;
+            }
+            for (int i = from; i < n; ++i)
+                out[i] = process();
         }
     };
 }

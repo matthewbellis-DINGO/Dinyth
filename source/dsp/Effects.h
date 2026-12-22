@@ -77,6 +77,9 @@ namespace dsp
         int toneClock = 0;
         bool started = false;
         Smoother wet, depthWow, depthFlutter, ageAmount;
+        // How far the tape has "caught" (0 to 1): the delay and the worn sound grow from nothing
+        // when it's switched on, so there's never a mix of dry and late sound (which would swish)
+        Smoother engaging, engaged;
     };
 
     // Echoes locked to the tempo, with optional ping-pong between the left and right

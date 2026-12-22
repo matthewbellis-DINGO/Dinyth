@@ -23,10 +23,11 @@ namespace dsp
         fastFade = false;
         note = newNote;
         velocity = newVelocity;
+        velocityCurveTarget = std::pow (newVelocity, 1.3f);
         if (! wasActive)
         {
             velocityNow = newVelocity; // a fresh note starts at its own velocity
-            velocityCurve = std::pow (newVelocity, 1.3f);
+            velocityCurve = velocityCurveTarget;
         }
         targetPitch = (float) newNote;
         pitch = glideFrom >= 0.0f ? glideFrom : targetPitch;
@@ -164,17 +165,7 @@ namespace dsp
         note = -1;
     }
 
-    float Voice::fastTan (float x)
-    {
-        if (x < 0.8f)
-        {
-            const auto x2 = x * x;
-            return x * (1.0f + x2 * (0.333333f + x2 * (0.133333f + x2 * 0.053968f)));
-        }
-        return std::tan (std::min (x, 1.5f));
-    }
-
-    void Voice::render (float* left, float* right, int numSamples, const VoiceChunk& c, int from)
+    void Voice::renderSources (int numSamples, const VoiceChunk& c, VoiceWork& w, int from)
     {
         // Take the envelope times from the engine, keeping where each envelope is
         ampEnv.attackCoef = c.ampTemplate.attackCoef;
@@ -188,11 +179,11 @@ namespace dsp
         pitchEnv.coef = c.pitchEnvCoef;
         if (fastFade)
             ampEnv.releaseCoef = c.fastReleaseCoef;
-        noiseTone.setCutoff (9000.0f, c.sampleRate);
+        noiseTone.g = c.noiseToneG;
 
         float copyRatio[4];
         for (int s = 0; s < 4; ++s)
-            copyRatio[s] = c.detuneRatio[s] * (1.0f + c.vintage.start * 0.0012f * copyDrift[s]);
+            copyRatio[s] = c.detuneRatio[s] * (1.0f + c.vintageStart * 0.0012f * copyDrift[s]);
 
         // Stack copies: where each one's level is heading. Copies that were just switched off
         // keep playing until they've faded out.
@@ -250,13 +241,12 @@ namespace dsp
             modeFade = 0.0f;
         }
 
-        const auto curveTarget = std::pow (velocity, 1.3f);
-        const auto noiseOn = c.noiseLevel.start > 0.0f || c.noiseLevel.end (numSamples) > 0.0f;
-        const auto pulseOn = c.pulseLevel.start > 0.0f || c.pulseLevel.end (numSamples) > 0.0f;
-        const auto subOn = c.subLevel.start > 0.0f || c.subLevel.end (numSamples) > 0.0f;
-        const auto maxCutoff = std::min (20000.0f, 0.42f * c.sampleRate);
-        const auto invRate = 1.0f / c.sampleRate;
+        ladderRuns = filterMode == 0 || (modeFade < 1.0f && fadeFromMode == 0);
+        svfRuns = filterMode != 0 || (modeFade < 1.0f && fadeFromMode != 0);
 
+        // First everything that has to go one sample at a time: wander, glides and envelopes
+        const auto invRate = 1.0f / c.sampleRate;
+        ChunkArray wandering, pitches, velocities, curves, pitchEnvs, filterEnvs, amps;
         for (int i = from; i < numSamples; ++i)
         {
             // Slow analogue wander
@@ -267,89 +257,178 @@ namespace dsp
                 wanderTime = 0.1f + (float) (random.next() % 900) / 3000.0f;
             }
             wander += (wanderTarget - wander) * c.wanderCoef;
-            const auto vintage = c.vintage.at (i);
-            const auto driftSemis = vintage * (0.07f * driftPitch + 0.06f * wander);
+            wandering[i] = wander;
+        }
 
-            if (c.glideCoef > 0.0f)
-                pitch = targetPitch + (pitch - targetPitch) * c.glideCoef;
-            else
-                pitch = targetPitch;
+        // Glides that have arrived (closer than anyone could hear) stay put
+        if (c.glideCoef <= 0.0f || std::abs (pitch - targetPitch) < 1.0e-5f)
+        {
+            pitch = targetPitch;
+            std::fill (pitches + from, pitches + numSamples, pitch);
+        }
+        else
+            for (int i = from; i < numSamples; ++i)
+                pitches[i] = pitch = targetPitch + (pitch - targetPitch) * c.glideCoef;
 
-            velocityNow += (velocity - velocityNow) * c.velocityCoef;
-            velocityCurve += (curveTarget - velocityCurve) * c.velocityCoef;
-            const auto keyOctaves = (pitch - 60.0f) * (1.0f / 12.0f); // follows the glide
-
-            const auto lfoValue = c.lfo[i];
-            const auto semis = pitch + c.pitchOffset + c.pitchMod[i] + pitchEnv.process() * c.pitchEnvSemis + driftSemis;
-            const auto dt = 440.0f * std::exp2 ((semis - 69.0f) * (1.0f / 12.0f)) * invRate;
-
-            const auto width = juce::jlimit (0.0f, 0.95f, c.pulseWidth.at (i) + c.pwmDepth.at (i) * 0.9f * (0.5f + 0.5f * lfoValue));
-            const auto duty = Params::pulseDuty (width);
-            const auto sawLevel = c.sawLevel.at (i), pulseLevel = c.pulseLevel.at (i);
-
-            float l = 0.0f, r = 0.0f, low = 0.0f;
-            for (int s = 0; s < copies; ++s)
+        if (std::abs (velocityNow - velocity) < 1.0e-6f && std::abs (velocityCurve - velocityCurveTarget) < 1.0e-6f)
+        {
+            velocityNow = velocity;
+            velocityCurve = velocityCurveTarget;
+            std::fill (velocities + from, velocities + numSamples, velocityNow);
+            std::fill (curves + from, curves + numSamples, velocityCurve);
+        }
+        else
+            for (int i = from; i < numSamples; ++i)
             {
-                float saw, pulse, sub;
-                osc[s].process (dt * copyRatio[s], duty, saw, pulse, sub, pulseOn, subOn && s == 0);
-                copyGainLeft[s] += (targetLeft[s] - copyGainLeft[s]) * c.copyGainCoef;
-                copyGainRight[s] += (targetRight[s] - copyGainRight[s]) * c.copyGainCoef;
-                const auto tone = saw * sawLevel + pulse * pulseLevel;
-                l += tone * copyGainLeft[s];
-                r += tone * copyGainRight[s];
-                if (s == 0)
-                    low = sub * c.subLevel.at (i);
+                velocities[i] = velocityNow += (velocity - velocityNow) * c.velocityCoef;
+                curves[i] = velocityCurve += (velocityCurveTarget - velocityCurve) * c.velocityCoef;
             }
 
-            if (noiseOn)
-                low += noiseTone.process (noiseSource.bipolar()) * c.noiseLevel.at (i) * c.noiseScale;
-            l += low * 0.7071f;
-            r += low * 0.7071f;
-
-            const auto env = filterEnv.process();
-            const auto cutoffOct = c.cutoffOct.at (i) + c.keyTrack.at (i) * keyOctaves + c.filterEnvOct.at (i) * env
-                                   + c.lfoFilterOct.at (i) * lfoValue + c.filterVelOct.at (i) * (velocityNow - 1.0f)
-                                   + vintage * 0.25f * driftCutoff;
-            const auto ladderK = c.ladderK.at (i), svfK = c.svfK.at (i), drive = c.drive.at (i);
-            const auto hz = juce::jlimit (16.0f, maxCutoff, std::exp2 (cutoffOct));
-            const auto g = fastTan (pi * hz * invRate);
-            const auto makeup = 1.0f / std::sqrt (drive); // the drive's level back down, for both sides
-
-            // One filter step for one side; while switching type, both types run and crossfade
-            auto filterSide = [&] (int side, float x) {
-                const auto fading = modeFade < 1.0f;
-                float ladderOut = 0.0f, lowOut = 0.0f, bandOut = 0.0f, highOut = 0.0f;
-                if (filterMode == 0 || (fading && fadeFromMode == 0))
-                    ladderOut = ladder[side].process (x, g, ladderK, drive, makeup);
-                if (filterMode != 0 || (fading && fadeFromMode != 0))
-                    svf[side].processAll (x, g, svfK, drive, makeup, lowOut, bandOut, highOut);
-                auto pick = [&] (int mode) { return mode == 0 ? ladderOut : mode == 1 ? lowOut : mode == 2 ? bandOut : highOut; };
-                const auto now = pick (filterMode);
-                if (! fading)
-                    return now;
-                const auto before = pick (fadeFromMode);
-                return before + (now - before) * modeFade;
-            };
-
-            const auto yl = filterSide (0, l);
-            const auto yr = stereoFilters ? filterSide (1, r) : yl;
-            if (modeFade < 1.0f)
-                modeFade = std::min (1.0f, modeFade + c.modeFadeStep);
-
-            const auto ampVel = c.ampVel.at (i);
-            const auto velocityGain = 1.0f - ampVel + ampVel * velocityCurve;
-            const auto amp = ampEnv.process() * velocityGain * (1.0f - c.lfoAmp.at (i) * 0.5f * (1.0f - lfoValue));
-            auto stealGain = 1.0f;
-            if (stealLeft > 0) // fading out for a steal
+        pitchEnv.render (pitchEnvs, from, numSamples);
+        filterEnv.render (filterEnvs, from, numSamples);
+        ampEnv.render (amps, from, numSamples);
+        if (stealLeft > 0) // fading out for a steal: a quick curve down, no corner at the end
+            for (int i = from; i < numSamples && stealLeft > 0; ++i)
             {
-                stealGain = (float) stealLeft / (float) stealLength;
-                stealGain *= stealGain; // a quick curve down, no corner at the end
+                const auto gain = (float) stealLeft / (float) stealLength;
+                amps[i] *= gain * gain;
                 --stealLeft; // at 0, renderVoices starts the new note right here
             }
-            const auto outLeft = yl * amp * stealGain, outRight = yr * amp * stealGain;
-            // A voice that has gone bad (NaN or infinity) stops now and adds nothing, rather than
-            // poisoning everything after it
-            if (! (isFiniteBits (outLeft) && isFiniteBits (outRight)))
+
+        // Then the sums that can go four at a time: the pitch, the cutoff and the level
+        const F4 one (1.0f), drift (0.07f * driftPitch), pitchEnvSemis (c.pitchEnvSemis);
+        const F4 hzToStep (440.0f * invRate), maxCutoff (std::min (20000.0f, 0.42f * c.sampleRate));
+        ChunkArray steps;
+        for (int i = from; i < numSamples; i += 4)
+        {
+            const auto vintage = F4::load (c.vintage + i);
+            const auto notePitch = F4::load (pitches + i);
+            const auto semis = notePitch + F4::load (c.pitch + i) + F4::load (pitchEnvs + i) * pitchEnvSemis
+                               + vintage * (drift + F4 (0.06f) * F4::load (wandering + i));
+            (hzToStep * exp2 ((semis - F4 (69.0f)) * F4 (1.0f / 12.0f))).store (steps + i);
+
+            const auto velocityAt = F4::load (velocities + i);
+            const auto cutoffOct = F4::load (c.cutoffOct + i)
+                                   + F4::load (c.keyTrack + i) * ((notePitch - F4 (60.0f)) * F4 (1.0f / 12.0f)) // follows the glide
+                                   + F4::load (c.filterEnvOct + i) * F4::load (filterEnvs + i)
+                                   + F4::load (c.filterVelOct + i) * (velocityAt - one)
+                                   + vintage * F4 (0.25f * driftCutoff);
+            // (in octaves: 16 Hz to about 32 kHz, before the exact limits, so the maths can't overflow)
+            const auto hz = min (max (exp2 (min (max (cutoffOct, F4 (3.0f)), F4 (15.0f))), F4 (16.0f)), maxCutoff);
+            const auto g = tanUpTo1p5 (hz * F4 (pi * invRate));
+            if (ladderRuns)
+            {
+                const auto G = g / (one + g);
+                const auto G2 = G * G;
+                G.store (w.ladderG + i);
+                (one / (one + F4::load (c.ladderK + i) * (G2 * G2))).store (w.ladderSolve + i);
+            }
+            if (svfRuns)
+            {
+                g.store (w.svfG + i);
+                (one / (one + g * (g + F4::load (c.svfK + i)))).store (w.svfSolve + i);
+            }
+
+            const auto ampVel = F4::load (c.ampVel + i);
+            const auto velocityGain = one - ampVel + ampVel * F4::load (curves + i);
+            (F4::load (amps + i) * velocityGain * F4::load (c.tremolo + i) * F4::load (c.makeup + i)).store (w.amp + i);
+        }
+
+        // The oscillators, each Stack copy fading to its own place in the stereo field
+        std::fill (w.left + from, w.left + numSamples + 4, 0.0f);
+        auto* right = stereoFilters ? w.right.data : nullptr; // (one copy sits in the middle: both sides are the same)
+        if (stereoFilters)
+            std::fill (w.right + from, w.right + numSamples + 4, 0.0f);
+        ChunkArray lows;
+        std::fill (lows + from, lows + numSamples + 4, 0.0f);
+
+        ChunkArray gainLeft, gainRight;
+        auto fadeTo = [&] (float& gain, float target, float* out) {
+            if (std::abs (gain - target) < 1.0e-6f)
+            {
+                gain = target;
+                std::fill (out + from, out + numSamples, gain);
+            }
+            else
+                for (int i = from; i < numSamples; ++i)
+                    out[i] = gain += (target - gain) * c.copyGainCoef;
+        };
+        for (int s = 0; s < copies; ++s)
+        {
+            fadeTo (copyGainLeft[s], targetLeft[s], gainLeft);
+            fadeTo (copyGainRight[s], targetRight[s], gainRight);
+            osc[s].render (from, numSamples, steps, copyRatio[s], c.duty, c.sawOn ? c.sawLevel.data : nullptr,
+                           c.pulseOn ? c.pulseLevel.data : nullptr, c.subOn ? c.subLevel.data : nullptr,
+                           gainLeft, gainRight, w.left, right, s == 0 ? lows.data : nullptr);
+        }
+
+        if (c.noiseOn)
+            for (int i = from; i < numSamples; ++i)
+                lows[i] += noiseTone.process (noiseSource.bipolar()) * c.noiseLevel[i] * c.noiseScale;
+
+        // The sub and noise go in the middle; then the filter drive
+        if (c.subOn || c.noiseOn)
+            for (int i = from; i < numSamples; i += 4)
+            {
+                const auto low = F4::load (lows + i) * F4 (0.7071f);
+                (F4::load (w.left + i) + low).store (w.left + i);
+                if (stereoFilters)
+                    (F4::load (w.right + i) + low).store (w.right + i);
+            }
+    }
+
+    void Voice::addFilterLanes (VoiceWork& w, FilterLane* ladders, int& ladderCount, FilterLane* svfs, int& svfCount)
+    {
+        for (int side = 0; side < (stereoFilters ? 2 : 1); ++side)
+        {
+            const float* in = side == 0 ? w.left : w.right;
+            if (ladderRuns)
+                ladders[ladderCount++] = { in, w.ladderG, w.ladderSolve, ladder[side].s, w.ladderOut[side], nullptr, nullptr };
+            if (svfRuns)
+                svfs[svfCount++] = { in, w.svfG, w.svfSolve, svf[side].ic, w.low[side], w.band[side], w.high[side] };
+        }
+    }
+
+    void Voice::finish (float* left, float* right, int numSamples, const VoiceChunk& c, const VoiceWork& w, int from)
+    {
+        auto pick = [&] (int mode, int side) -> const float* {
+            return mode == 0 ? w.ladderOut[side] : mode == 1 ? w.low[side] : mode == 2 ? w.band[side] : w.high[side];
+        };
+        const auto sides = stereoFilters ? 2 : 1;
+        ChunkArray out[2];
+
+        if (modeFade < 1.0f) // switching filter type: crossfade from the old one to the new one
+        {
+            auto fade = modeFade;
+            for (int i = from; i < numSamples; ++i)
+            {
+                for (int side = 0; side < sides; ++side)
+                {
+                    const auto before = pick (fadeFromMode, side)[i];
+                    out[side][i] = (before + (pick (filterMode, side)[i] - before) * fade) * w.amp[i];
+                }
+                fade = std::min (1.0f, fade + c.modeFadeStep);
+            }
+            modeFade = fade;
+        }
+        else
+            for (int side = 0; side < sides; ++side)
+            {
+                const auto* filtered = pick (filterMode, side);
+                for (int i = from; i < numSamples; i += 4)
+                    (F4::load (filtered + i) * F4::load (w.amp + i)).store (out[side] + i);
+            }
+
+        const float* outLeft = out[0];
+        const float* outRight = out[sides - 1];
+        // A voice that has gone bad (NaN or infinity) stops now and adds nothing more, rather than
+        // poisoning everything after it
+        auto bad = false;
+        for (int i = from; i < numSamples; i += 4)
+            bad = bad || anyBad (F4::load (outLeft + i)) || anyBad (F4::load (outRight + i));
+        for (int i = from; bad && i < numSamples; ++i) // (rare: find exactly where)
+        {
+            if (! (isFiniteBits (outLeft[i]) && isFiniteBits (outRight[i])))
             {
                 kill();
                 for (auto& f : ladder)
@@ -357,11 +436,17 @@ namespace dsp
                 for (auto& f : svf)
                     f.reset();
                 noiseTone.reset();
+                for (auto& o : osc)
+                    o.reset (0.0f);
+                pitch = targetPitch;
                 velocityNow = velocityCurve = 1.0f;
-                return;
+                numSamples = i;
             }
-            left[i] += outLeft;
-            right[i] += outRight;
+        }
+        for (int i = from; i < numSamples; ++i)
+        {
+            left[i] += outLeft[i];
+            right[i] += outRight[i];
         }
     }
 
@@ -382,8 +467,7 @@ namespace dsp
         oversampler->initProcessing ((size_t) maxBlock);
 
         mix.setSize (2, maxBlock);
-        lfoBuffer.assign ((size_t) chunkSize, 0.0f);
-        pitchModBuffer.assign ((size_t) chunkSize, 0.0f);
+        jassert (chunkSize <= maxChunk);
 
         for (int i = 0; i < voiceSlots; ++i)
             voices[i].prepare (i);
@@ -396,6 +480,19 @@ namespace dsp
         smoothChunk = std::pow (smoothPerSample, (float) chunkSize);
         bendPerSample = std::exp (-1.0f / (0.005f * osRate));
         lfoSmooth.setCutoff (300.0f, osRate);
+
+        // What only depends on the sample rate
+        chunk.sampleRate = osRate;
+        chunk.noiseScale = 1.4f * std::sqrt (osRate / 96000.0f);
+        OnePoleLowpass noiseTone;
+        noiseTone.setCutoff (9000.0f, osRate);
+        chunk.noiseToneG = noiseTone.g;
+        chunk.copyGainCoef = 1.0f - std::exp (-1.0f / (0.004f * osRate));
+        chunk.modeFadeStep = 1.0f / (0.01f * osRate);
+        chunk.wanderCoef = 1.0f - std::exp (-12.0f / osRate);
+        chunk.velocityCoef = 1.0f - std::exp (-1.0f / (0.003f * osRate));
+        chunk.fastReleaseCoef = std::exp (-4.6f / (0.005f * osRate));
+        chunkSettingsKnown = false; // everything else is worked out again on the first chunk
         driveAmount.setTime (0.02f, osRate);
         driveMix.setTime (0.02f, osRate);
         hpfKnob.setTime (0.015f, osRate);
@@ -551,6 +648,7 @@ namespace dsp
 
         if (driveWanted || driveMix.value > 0.0001f)
         {
+            float shapedFor = -1.0f, gain = 1.0f, bias = 0.0f, makeup = 1.0f, offset = 0.0f;
             for (int i = 0; i < osLength; ++i)
             {
                 hpfKnob.process (params.hpf);
@@ -558,10 +656,14 @@ namespace dsp
                 retune (i);
                 const auto mixAmount = driveMix.process (driveWanted ? 1.0f : 0.0f);
                 const auto amount = driveAmount.process (amountTarget);
-                const auto gain = 1.0f + 12.0f * std::pow (amount, 1.3f);
-                const auto bias = 0.15f * amount;
-                const auto makeup = 1.0f / (0.6f + 0.4f * std::sqrt (gain));
-                const auto offset = softClip (bias);
+                if (amount != shapedFor) // (a still knob costs nothing)
+                {
+                    shapedFor = amount;
+                    gain = 1.0f + 12.0f * std::pow (amount, 1.3f);
+                    bias = 0.15f * amount;
+                    makeup = 1.0f / (0.6f + 0.4f * std::sqrt (gain));
+                    offset = softClip (bias);
+                }
 
                 for (int ch = 0; ch < 2; ++ch)
                 {
@@ -594,24 +696,45 @@ namespace dsp
             const auto length = std::min (chunkSize, osEnd - pos);
             prepareChunk (params, pos, length);
 
+            Voice* together[voiceSlots];
+            int count = 0;
             for (auto& voice : voices)
             {
                 if (! voice.isActive())
                     continue;
-                int from = 0;
                 if (voice.isStealing() && voice.stealSamplesLeft() <= length)
                 {
-                    // The stolen note fades out, then the new one (if it waited) starts at that very sample
-                    from = voice.stealSamplesLeft();
-                    voice.render (osLeft + pos, osRight + pos, from, chunk);
+                    // The stolen note fades out, then the new one (if it waited) starts at that
+                    // very sample: this voice's chunk is in two parts
+                    auto* alone = &voice;
+                    const auto from = voice.stealSamplesLeft();
+                    renderTogether (&alone, 1, osLeft + pos, osRight + pos, from, 0);
                     voice.startStolenNote();
-                    if (! voice.isActive())
-                        continue;
+                    if (voice.isActive() && from < length)
+                        renderTogether (&alone, 1, osLeft + pos, osRight + pos, length, from);
+                    continue;
                 }
-                if (from < length)
-                    voice.render (osLeft + pos, osRight + pos, length, chunk, from);
+                together[count++] = &voice;
             }
+            renderTogether (together, count, osLeft + pos, osRight + pos, length, 0);
         }
+    }
+
+    void SynthEngine::renderTogether (Voice* const* list, int count, float* left, float* right, int length, int from)
+    {
+        if (length <= from)
+            return;
+        FilterLane ladders[voiceSlots * 2], svfs[voiceSlots * 2];
+        int ladderCount = 0, svfCount = 0;
+        for (int i = 0; i < count; ++i)
+        {
+            list[i]->renderSources (length, chunk, voiceWork[i], from);
+            list[i]->addFilterLanes (voiceWork[i], ladders, ladderCount, svfs, svfCount);
+        }
+        LadderFilter::process (ladders, ladderCount, chunk.ladderK, chunk.ladderIn, from, length);
+        SvfFilter::process (svfs, svfCount, chunk.svfK, chunk.svfIn, from, length);
+        for (int i = 0; i < count; ++i)
+            list[i]->finish (left, right, length, chunk, voiceWork[i], from);
     }
 
     void SynthEngine::prepareChunk (const EngineParams& p, int osPosition, int length)
@@ -645,67 +768,86 @@ namespace dsp
             firstChunk = false;
         }
 
-        chunk.sampleRate = osRate;
-        chunk.cutoffOct = smoothed (sCutoff, targetCutoff, length);
-        const auto resoRamp = smoothed (sReso, p.resonance, length);
-        chunk.ladderK = { 4.15f * resoRamp.start, 4.15f * resoRamp.step };
-        chunk.svfK = { 2.0f * (1.0f - 0.985f * resoRamp.start), -2.0f * 0.985f * resoRamp.step };
-        chunk.sawLevel = smoothed (sSaw, p.sawLevel, length);
-        chunk.pulseLevel = smoothed (sPulse, p.pulseLevel, length);
-        chunk.subLevel = smoothed (sSub, p.subLevel, length);
-        chunk.noiseLevel = smoothed (sNoise, p.noiseLevel, length);
-        chunk.pulseWidth = smoothed (sWidth, p.pulseWidth, length);
-        chunk.pwmDepth = smoothed (sPwm, targetPwm, length);
-        chunk.drive = smoothed (sDrive, targetDrive, length);
-        const auto envAmt = smoothed (sEnvAmt, p.filterEnv, length);
-        chunk.filterEnvOct = { envAmt.start * 7.0f, envAmt.step * 7.0f };
-        // The LFO's filter depth is curved (x^1.5); a ramp between the curved ends is close enough
-        const auto lfoFilterStart = std::pow (sLfoFilter.value, 1.5f) * 4.0f;
-        smoothed (sLfoFilter, targetLfoFilter, length);
-        const auto lfoFilterEnd = std::pow (sLfoFilter.value, 1.5f) * 4.0f;
-        chunk.lfoFilterOct = { lfoFilterStart, (lfoFilterEnd - lfoFilterStart) / (float) length };
-        chunk.keyTrack = smoothed (sKeyTrack, p.keyTrack, length);
-        const auto filterVel = smoothed (sFilterVel, p.filterVel, length);
-        chunk.filterVelOct = { filterVel.start * 3.0f, filterVel.step * 3.0f };
-        chunk.lfoAmp = smoothed (sLfoAmp, p.lfoAmp, length);
-        chunk.ampVel = smoothed (sAmpVel, p.ampVel, length);
-        chunk.vintage = smoothed (sVintage, targetVintage, length);
-
-        // The stack: copies spread evenly across the detune and the stereo field
-        static const float positions[4][4] = {
-            { 0.0f, 0.0f, 0.0f, 0.0f },
-            { -0.5f, 0.5f, 0.0f, 0.0f },
-            { -1.0f, 0.0f, 1.0f, 0.0f },
-            { -1.0f, -1.0f / 3.0f, 1.0f / 3.0f, 1.0f },
+        auto fill = [length] (float* out, auto valueAt) {
+            for (int i = 0; i < length; i += 4)
+                valueAt (i).store (out + i);
         };
-        chunk.stack = juce::jlimit (1, 4, p.stackVoices);
-        const auto spreadCents = 40.0f * p.detune * std::sqrt (p.detune);
-        for (int s = 0; s < 4; ++s)
+        auto fillRamp = [&] (float* out, const Ramp& ramp) { fill (out, [&] (int i) { return ramp.four (i); }); };
+
+        const auto cutoffOct = smoothed (sCutoff, targetCutoff, length);
+        const auto resoRamp = smoothed (sReso, p.resonance, length);
+        fillRamp (chunk.ladderK, { 4.15f * resoRamp.start, 4.15f * resoRamp.step });
+        fillRamp (chunk.svfK, { 2.0f * (1.0f - 0.985f * resoRamp.start), -2.0f * 0.985f * resoRamp.step });
+        const auto saw = smoothed (sSaw, p.sawLevel, length), pulse = smoothed (sPulse, p.pulseLevel, length);
+        const auto sub = smoothed (sSub, p.subLevel, length), noise = smoothed (sNoise, p.noiseLevel, length);
+        chunk.sawOn = ! saw.isSilent (length);
+        chunk.pulseOn = ! pulse.isSilent (length);
+        chunk.subOn = ! sub.isSilent (length);
+        chunk.noiseOn = ! noise.isSilent (length);
+        fillRamp (chunk.sawLevel, saw);
+        fillRamp (chunk.pulseLevel, pulse);
+        fillRamp (chunk.subLevel, sub);
+        fillRamp (chunk.noiseLevel, noise);
+        const auto width = smoothed (sWidth, p.pulseWidth, length), pwm = smoothed (sPwm, targetPwm, length);
+        const auto drive = smoothed (sDrive, targetDrive, length);
+        fill (chunk.svfIn, [&] (int i) { return drive.four (i) * F4 (0.7f); });
+        // Lost bass at high resonance is partly given back, so the ladder doesn't thin out
+        fill (chunk.ladderIn, [&] (int i) { return drive.four (i) * (F4 (1.0f) + F4 (0.45f) * F4::load (chunk.ladderK + i)); });
+        fill (chunk.makeup, [&] (int i) { return F4 (1.0f) / sqrt (drive.four (i)); });
+        const auto envAmt = smoothed (sEnvAmt, p.filterEnv, length);
+        fillRamp (chunk.filterEnvOct, { envAmt.start * 7.0f, envAmt.step * 7.0f });
+        // The LFO's filter depth is curved (x^1.5); a ramp between the curved ends is close enough
+        const auto lfoFilterStart = sLfoFilter.value * std::sqrt (std::max (0.0f, sLfoFilter.value)) * 4.0f;
+        smoothed (sLfoFilter, targetLfoFilter, length);
+        const auto lfoFilterEnd = sLfoFilter.value * std::sqrt (std::max (0.0f, sLfoFilter.value)) * 4.0f;
+        const Ramp lfoFilterOct { lfoFilterStart, (lfoFilterEnd - lfoFilterStart) / (float) length };
+        fillRamp (chunk.keyTrack, smoothed (sKeyTrack, p.keyTrack, length));
+        const auto filterVel = smoothed (sFilterVel, p.filterVel, length);
+        fillRamp (chunk.filterVelOct, { filterVel.start * 3.0f, filterVel.step * 3.0f });
+        const auto lfoAmp = smoothed (sLfoAmp, p.lfoAmp, length);
+        fillRamp (chunk.ampVel, smoothed (sAmpVel, p.ampVel, length));
+        const auto vintage = smoothed (sVintage, targetVintage, length);
+        chunk.vintageStart = vintage.start;
+        fillRamp (chunk.vintage, vintage);
+
+        // These only change when a knob does: the same settings as last time cost nothing
+        const std::array<float, 13> settings { (float) p.stackVoices, p.detune, p.spread, p.glide, p.aAttack, p.aDecay, p.aSustain,
+                                               p.aRelease, p.fAttack, p.fDecay, p.fSustain, p.fRelease, p.pEnvDecay };
+        if (! chunkSettingsKnown || settings != chunkSettings)
         {
-            const auto position = positions[chunk.stack - 1][s];
-            chunk.detuneRatio[s] = std::exp2 (spreadCents * position / 1200.0f);
-            const auto angle = (position * (chunk.stack > 1 ? p.spread : 0.0f) + 1.0f) * pi * 0.25f;
-            chunk.panLeft[s] = std::cos (angle);
-            chunk.panRight[s] = std::sin (angle);
+            chunkSettings = settings;
+            chunkSettingsKnown = true;
+
+            // The stack: copies spread evenly across the detune and the stereo field
+            static const float positions[4][4] = {
+                { 0.0f, 0.0f, 0.0f, 0.0f },
+                { -0.5f, 0.5f, 0.0f, 0.0f },
+                { -1.0f, 0.0f, 1.0f, 0.0f },
+                { -1.0f, -1.0f / 3.0f, 1.0f / 3.0f, 1.0f },
+            };
+            chunk.stack = juce::jlimit (1, 4, p.stackVoices);
+            const auto spreadCents = 40.0f * p.detune * std::sqrt (p.detune);
+            for (int s = 0; s < 4; ++s)
+            {
+                const auto position = positions[chunk.stack - 1][s];
+                chunk.detuneRatio[s] = std::exp2 (spreadCents * position / 1200.0f);
+                const auto angle = (position * (chunk.stack > 1 ? p.spread : 0.0f) + 1.0f) * pi * 0.25f;
+                chunk.panLeft[s] = std::cos (angle);
+                chunk.panRight[s] = std::sin (angle);
+            }
+            chunk.stackGain = 1.0f / std::sqrt ((float) chunk.stack);
+
+            const auto glideTime = Params::glideSeconds (p.glide);
+            chunk.glideCoef = glideTime < 0.0005f ? 0.0f : std::exp (-3.0f / (glideTime * osRate));
+
+            chunk.ampTemplate.setTimes (p.aAttack, p.aDecay, p.aSustain, p.aRelease, osRate);
+            chunk.filterTemplate.setTimes (p.fAttack, p.fDecay, p.fSustain, p.fRelease, osRate);
+            chunk.pitchEnvCoef = std::exp (-4.6f / (std::max (p.pEnvDecay, 0.001f) * osRate));
         }
-        chunk.stackGain = 1.0f / std::sqrt ((float) chunk.stack);
 
-        chunk.pitchOffset = (float) (p.octave * 12 + p.tune);
+        const auto pitchOffset = (float) (p.octave * 12 + p.tune);
         chunk.filterMode = p.filterMode;
-        chunk.noiseScale = 1.4f * std::sqrt (osRate / 96000.0f);
-        chunk.copyGainCoef = 1.0f - std::exp (-1.0f / (0.004f * osRate));
-        chunk.modeFadeStep = 1.0f / (0.01f * osRate);
-        chunk.wanderCoef = 1.0f - std::exp (-12.0f / osRate);
-        chunk.velocityCoef = 1.0f - std::exp (-1.0f / (0.003f * osRate));
         chunk.pitchEnvSemis = p.pEnvAmount;
-        chunk.fastReleaseCoef = std::exp (-4.6f / (0.005f * osRate));
-
-        const auto glideTime = Params::glideSeconds (p.glide);
-        chunk.glideCoef = glideTime < 0.0005f ? 0.0f : std::exp (-3.0f / (glideTime * osRate));
-
-        chunk.ampTemplate.setTimes (p.aAttack, p.aDecay, p.aSustain, p.aRelease, osRate);
-        chunk.filterTemplate.setTimes (p.fAttack, p.fDecay, p.fSustain, p.fRelease, osRate);
-        chunk.pitchEnvCoef = std::exp (-4.6f / (std::max (p.pEnvDecay, 0.001f) * osRate));
 
         // The LFO, either free in Hz or locked to the song
         const auto& tempo = blockTempo;
@@ -761,11 +903,21 @@ namespace dsp
                 lfoBlend = std::min (1.0f, lfoBlend + blendStep);
             }
             lfoLast = value;
-            lfoBuffer[(size_t) i] = value;
-            pitchModBuffer[(size_t) i] = bendStart + bendStep * (float) (i + 1) + vibrato * value;
+            lfoBuffer[i] = value;
         }
-        chunk.lfo = lfoBuffer.data();
-        chunk.pitchMod = pitchModBuffer.data();
+
+        // What the LFO moves, together with the knobs it moves around
+        const Ramp bent { bendStart, bendStep };
+        const F4 one (1.0f), half (0.5f), vibratoDepth (vibrato), offset (pitchOffset);
+        for (int i = 0; i < length; i += 4)
+        {
+            const auto lfoNow = F4::load (lfoBuffer + i);
+            (offset + bent.four (i) + vibratoDepth * lfoNow).store (chunk.pitch + i);
+            (cutoffOct.four (i) + lfoFilterOct.four (i) * lfoNow).store (chunk.cutoffOct + i);
+            (one - lfoAmp.four (i) * half * (one - lfoNow)).store (chunk.tremolo + i);
+            const auto widthNow = min (max (width.four (i) + pwm.four (i) * F4 (0.9f) * (half + half * lfoNow), F4 (0.0f)), F4 (0.95f));
+            (half - F4 (0.45f) * widthNow).store (chunk.duty + i); // Params::pulseDuty
+        }
     }
 
     Ramp SynthEngine::smoothed (Smoother& smoother, float target, int length)

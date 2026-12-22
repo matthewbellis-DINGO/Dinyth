@@ -231,10 +231,12 @@ namespace dsp
         for (auto& l : line)
             l.setMaxSamples ((int) (0.03f * sampleRate));
         wowNoise.setCutoff (1.2f, sampleRate);
-        wet.setTime (0.05f, sampleRate);
+        wet.setTime (0.01f, sampleRate);
         depthWow.setTime (0.1f, sampleRate);
         depthFlutter.setTime (0.1f, sampleRate);
         ageAmount.setTime (0.05f, sampleRate);
+        engaging.setTime (0.06f, sampleRate);
+        engaged.setTime (0.06f, sampleRate);
         reset();
     }
 
@@ -276,13 +278,17 @@ namespace dsp
         if (! started) // the first block after prepare starts where the settings are, no fade-in
         {
             wet.reset (on ? 1.0f : 0.0f);
+            engaging.reset (wet.value);
+            engaged.reset (wet.value);
             depthWow.reset (3.0f * wow * std::sqrt (wow) * 0.001f * sampleRate);
             depthFlutter.reset (0.3f * flutter * std::sqrt (flutter) * 0.001f * sampleRate);
             ageAmount.reset (age);
             started = true;
         }
-        if (! on && wet.value < 0.0001f)
+        if (! on && wet.value < 0.0001f && engaging.value < 0.0001f)
         {
+            engaging.reset (0.0f);
+            engaged.reset (0.0f);
             for (int i = 0; i < numSamples; ++i)
             {
                 line[0].push (left[i]);
@@ -294,13 +300,19 @@ namespace dsp
         running = true;
 
         const auto msToSamples = 0.001f * sampleRate;
-        const auto minimumDelay = std::max (3.0f, 0.25f * msToSamples);
+        // The shortest delay the line can read smoothly: as good as no delay at all
+        const auto shortest = 2.0f;
+        const auto minimumDelay = std::max (3.0f, 0.25f * msToSamples) - shortest;
         const auto wowTarget = 3.0f * wow * std::sqrt (wow) * msToSamples;
         const auto flutterTarget = 0.3f * flutter * std::sqrt (flutter) * msToSamples;
 
         for (int i = 0; i < numSamples; ++i)
         {
-            const auto w = wet.process (on ? 1.0f : 0.0f);
+            // Switching on: over to the tape while it's still in step with the dry sound, then
+            // its delay grows (a small dip in pitch, like a real machine catching). Switching off
+            // goes back the same way.
+            const auto caught = engaged.process (engaging.process (on && wet.value > 0.95f ? 1.0f : 0.0f));
+            const auto w = wet.process (on || caught > 0.01f ? 1.0f : 0.0f);
 
             advanceWobble();
 
@@ -308,10 +320,11 @@ namespace dsp
             const auto flutterSignal = 0.7f * std::sin (twoPi * flutterPhase) + 0.3f * std::sin (twoPi * flutterPhase2);
             // The wobble only ever adds delay on top of a tiny minimum (wowSignal is -1.4 to 1.4,
             // flutterSignal -1 to 1), so the tape makes the sound about 1 ms late, not 6
-            const auto delay = minimumDelay + depthWow.process (wowTarget) * (1.4f + wowSignal)
-                               + depthFlutter.process (flutterTarget) * (1.0f + flutterSignal);
+            const auto wobble = minimumDelay + depthWow.process (wowTarget) * (1.4f + wowSignal)
+                                + depthFlutter.process (flutterTarget) * (1.0f + flutterSignal);
+            const auto delay = shortest + wobble * caught;
             // Age glides (switching tape off fades it out with the settings it had)
-            const auto a = ageAmount.process (age);
+            const auto a = ageAmount.process (age) * caught;
             if ((toneClock++ & 31) == 0)
             {
                 const auto toneHz = 20000.0f * std::pow (0.22f, a);

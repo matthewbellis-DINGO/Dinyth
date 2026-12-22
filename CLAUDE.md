@@ -52,6 +52,15 @@ ceiling 0.966). The oversampler and limiter delays are reported to the host as l
   pulseDuty, vibratoSemitones) so the DSP and the display agree.
 - `source/dsp/EngineParams.h`: a plain copy of all settings, read once per block
   (`PluginProcessor::readParams`), plus `TempoInfo` (bpm, ppq, playing).
+- `source/dsp/Simd.h`: `F4`, four floats at once (SSE2 on x64, plain code elsewhere), and
+  `exp2`, `tanUpTo1p5`, `softClip` for it. One version of the maths on every PC, on purpose.
+- A voice plays a chunk (64 samples or fewer) in three steps (`SynthEngine::renderTogether`):
+  `Voice::renderSources` (envelopes, glides, then pitch/cutoff/level four samples at a time, then
+  the oscillators), the filters for all voices together (`Filters.cpp`: a filter's samples must
+  wait for each other, so eight voice-sides share the wait), and `Voice::finish`. What every
+  voice shares (knob ramps, LFO, PWM) is worked out once in `prepareChunk`. Buffers are padded
+  to fours (`ChunkArray`); padding is never heard. A voice sounds bit-for-bit the same whichever
+  voices it shares the filters with.
 - `source/dsp/SynthParts.h`: DCO (saw/pulse/sub, one phase; 4-sample B-spline BLEP corrections,
   `polyBlep4`, falling back to the 2-sample PolyBLEP only in wild pitch sweeps; a wave turned
   all the way down isn't worked out), the 4-pole TPT ladder
@@ -101,7 +110,8 @@ ceiling 0.966). The oversampler and limiter delays are reported to the host as l
   `DINYTH_SCREENSHOT_DIR` writes page PNGs.
 - `HostTests.cpp` ([host]): counts heap allocations inside processBlock (operator new, and
   malloc/realloc/calloc on Linux; must be 0; off in sanitizer builds), blocks bigger than
-  prepared, mono, 0-sample blocks, MIDI past the block end, re-prepare mid-note, playing
+  prepared (over 8192 samples they're played in parts: `processPart`), MIDI floods (`MidiStore`),
+  a real audio thread against a busy message thread ([threads], under TSan in CI), mono, 0-sample blocks, MIDI past the block end, re-prepare mid-note, playing
   without ppq; arp switched on while holding, 100% gate ties, LFO delay with the arp; the same
   key from two sources; a preset load and a project reopen interrupted half way; silent voices
   freed; idle CPU; the delay switched back on; sleeping never changes the sound (null test, with
@@ -119,14 +129,15 @@ ceiling 0.966). The oversampler and limiter delays are reported to the host as l
   ~50 note events and knob/switch moves, the fine click finder (`stepDb`: any step more than
   60 dB under the sound fails; a test proves it catches a -50 dB step), voice steals, stuck
   notes, same sound at every sample rate and buffer size, aliasing (< -60 dB; about -63), CPU (best of 3,
-  < 20% of a core here) and fading tails. `DINYTH_VERBOSE=1` prints per-preset numbers.
+  < 10% of a core here for the heaviest patch; a plain extra note is about 0.25%) and fading tails. `DINYTH_VERBOSE=1` prints per-preset numbers.
 - `ScreenshotTests.cpp` ([editor]): pages draw, two windows, closing the window with the Save
   box open (needs a screen: CI's sanitizer job runs the tests under Xvfb; skipped without one).
 - `StateTests.cpp` also checks every setting typed as text reads back the same, and
   `tests/reference/parameters.csv`: IDs, names, ranges, defaults and choices may only be
   added at the end (`DINYTH_UPDATE_PARAMETERS=1` adds new ones).
 - CI: `build_and_test.yml` (Windows: build, tests, pluginval 10, installer) and `linux.yml`
-  (GCC Release with the malloc counter, and ASan + UBSan; every test but CPU timing, under Xvfb).
+  (GCC Release with the malloc counter, and ASan + UBSan; every test but CPU timing, under Xvfb;
+  and TSan for the threaded test).
 
 ## Rules that keep it clean (learned the hard way, Dec 2026)
 
@@ -182,6 +193,8 @@ ceiling 0.966). The oversampler and limiter delays are reported to the host as l
   Bar-long LFO cycles follow the host's time signature and bar count. VST3 hosts give no bar
   count: Dinyth counts bars itself while the song plays (`countedBars`), and only guesses from
   the position after a start or a jump.
+- Switching the tape on goes over to it while it's in step with the dry sound, then lets its
+  delay grow (`engaged`): fading from dry straight to late sound swishes (it dipped 23 dB).
 - Known gaps: the tape's wobble is a moving delay that isn't reported as latency, by choice
   (reporting it would delay everyone): on average about 1 ms at the default Wow, about 5 ms at
   full Wow (peaks near 9 ms), more with the Character macro. Coming back from a bypass empties

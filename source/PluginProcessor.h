@@ -149,8 +149,40 @@ private:
     double lastBarStartPpq = 0.0;
     bool sleepAllowed = true;
     juce::AudioBuffer<float> work;
-    juce::MidiBuffer pendingMidi; // notes that came in a block with no samples, played at the start of the next
-    juce::MidiBuffer incoming;    // this block's MIDI: pending + host + on-screen keyboard (ours, never the host's)
+    // MIDI kept in a buffer that never grows (the audio thread mustn't allocate). A flood of
+    // messages (a stuck controller, a MIDI loop) fills it: then knobs and new notes are dropped
+    // first, and if even note-offs don't fit, everything is let go so nothing can hang.
+    struct MidiStore
+    {
+        static constexpr int capacity = 1024, keptForNoteOffs = 128;
+        juce::MidiBuffer buffer;
+        int count = 0;
+        bool overflowed = false;
+        void prepare()
+        {
+            buffer.ensureSize ((size_t) (capacity + 2) * 16); // (an event takes 9 bytes)
+            clear();
+        }
+        void clear()
+        {
+            buffer.clear();
+            count = 0;
+            overflowed = false;
+        }
+        void add (const juce::uint8* data, int numBytes, int position);
+        void add (const juce::MidiMessage& m, int position) { add (m.getRawData(), m.getRawDataSize(), position); }
+        // Call when everything is in: the "let go of everything" for a flood, at the end of the block
+        void finish (int numSamples)
+        {
+            if (overflowed)
+                buffer.addEvent (juce::MidiMessage::allNotesOff (1), numSamples - 1);
+        }
+    };
+    MidiStore pendingMidi; // notes that came in a block with no samples, played at the start of the next
+    MidiStore incoming;    // this block's MIDI: pending + host + on-screen keyboard (ours, never the host's)
+    // A block bigger than we keep room for is played in parts
+    static constexpr int biggestPart = 8192;
+    void processPart (juce::AudioBuffer<float>& buffer, const juce::MidiBuffer& midi, int offset, bool lastPart);
 
     static constexpr int scopeSize = 2048;
     std::vector<std::atomic<float>> scopeBuffer = std::vector<std::atomic<float>> (scopeSize); // read by the screen while audio writes

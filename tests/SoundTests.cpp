@@ -222,7 +222,7 @@ TEST_CASE ("A big patch runs well faster than real time", "[cpu]")
     const auto seconds = (juce::Time::getMillisecondCounterHiRes() - start) / 1000.0;
     INFO ("10 s of 8 notes x 4-voice stack with every effect took " << seconds << " s");
     WARN ("CPU: 10 s of the heaviest patch rendered in " << seconds << " s (" << (seconds * 10.0) << "% of one core)");
-    CHECK (seconds < 2.0 * render::cpuAllowance()); // 20% of one core, on a slow machine, for the heaviest patch there is
+    CHECK (seconds < 1.0 * render::cpuAllowance()); // 10% of one core, on a slow machine, for the heaviest patch there is
 }
 
 TEST_CASE ("Switching Hold off stops a held arp", "[sound]")

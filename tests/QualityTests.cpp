@@ -964,7 +964,7 @@ TEST_CASE ("Light on the CPU, and no slow-down as sounds fade to silence", "[qua
             seconds = std::min (seconds, timeIt ([&] { renderAt (plugin, rate, 512, 5.0, chord); }));
         }
         std::printf ("[quality] CPU, heaviest patch at %.1f kHz: %.1f%% of one core here\n", rate / 1000.0, seconds / 5.0 * 100.0);
-        CHECK (seconds < 1.0 * render::cpuAllowance()); // 20% of one core on this slow machine, for the heaviest patch there is
+        CHECK (seconds < 0.5 * render::cpuAllowance()); // 10% of one core here, for the heaviest patch there is
     }
 
     // A long reverb and delay tail fading away: tiny numbers mustn't slow it down
@@ -1181,4 +1181,72 @@ TEST_CASE ("With the arp on, the sustain pedal holds the keys and never makes it
     CHECK (mostVoices <= 3);
     CHECK (notesAfterLettingGo.size() >= 3);
     CHECK (rmsDb (take, 2.3, 2.6) < -90.0);
+}
+
+TEST_CASE ("Switching the tape on or off doesn't swish", "[quality]")
+{
+    // The tape runs a little late (that's what its wobble is). Fading straight from the dry sound
+    // to a late copy of it cancels some notes out on the way through (a swish). Here a steady
+    // tone goes through the tape as it's switched: its level must hold all the way.
+    constexpr float rate = 48000.0f;
+    double worst = 0.0;
+    for (auto wow : { 0.3f, 1.0f })
+        for (auto hz = 110.0; hz < 1800.0; hz *= 1.19)
+        {
+            dsp::TapeWobble tape;
+            tape.prepare (rate);
+            std::vector<double> power; // per whole cycle or 4 ms, whichever is longer
+            const auto window = (int) std::round (std::max (rate / hz, 0.004 * rate));
+            double sum = 0.0;
+            int count = 0;
+            juce::AudioBuffer<float> b (2, 64);
+            double phase = 0.0;
+            for (int block = 0; block < 2250; ++block) // 3 s: off, on at 1 s, off at 2 s
+            {
+                for (int i = 0; i < 64; ++i)
+                {
+                    const auto x = (float) (0.1 * std::sin (phase));
+                    phase += juce::MathConstants<double>::twoPi * hz / rate;
+                    b.setSample (0, i, x);
+                    b.setSample (1, i, x);
+                }
+                tape.process (b.getWritePointer (0), b.getWritePointer (1), 64, wow, 0.2f, 0.0f, block >= 750 && block < 1500);
+                for (int i = 0; i < 64; ++i)
+                {
+                    sum += b.getSample (0, i) * b.getSample (0, i);
+                    if (++count == window)
+                    {
+                        power.push_back (10.0 * std::log10 (sum / window / 0.005));
+                        sum = 0.0;
+                        count = 0;
+                    }
+                }
+            }
+            const auto lowest = *std::min_element (power.begin() + 10, power.end());
+            worst = std::min (worst, lowest);
+        }
+    std::printf ("[quality] tape switched on and off: the level dips by %.1f dB at worst\n", -worst);
+    CHECK (worst > -1.5);
+}
+
+TEST_CASE ("What a note costs", "[quality][cpu]")
+{
+    // The Init sound (no effects): one note, and a full 8-note chord. Best of 5 runs.
+    auto percent = [] (int notes) {
+        double best = 1.0e9;
+        for (int run = 0; run < 5; ++run)
+        {
+            PluginProcessor plugin;
+            std::vector<render::Note> chord;
+            for (int i = 0; i < notes; ++i)
+                chord.push_back ({ 0.0, 4.0, 48 + i * 3 });
+            const auto start = juce::Time::getMillisecondCounterHiRes();
+            renderAt (plugin, 48000.0, 512, 4.0, chord);
+            best = std::min (best, (juce::Time::getMillisecondCounterHiRes() - start) / 1000.0 / 4.0 * 100.0);
+        }
+        return best;
+    };
+    const auto one = percent (1), eight = percent (8);
+    std::printf ("[quality] CPU, plain sound: 1 note %.2f%%, 8 notes %.2f%% of one core (%.2f%% for each extra note)\n", one, eight, (eight - one) / 7.0);
+    CHECK (eight < 4.0 * render::cpuAllowance());
 }

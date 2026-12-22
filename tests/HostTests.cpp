@@ -6,6 +6,7 @@
 #include <new>
 #include <dsp/Arpeggiator.h>
 #include <map>
+#include <thread>
 
 // The odd things real hosts do, and real-time safety: the audio thread must never allocate.
 
@@ -212,6 +213,93 @@ TEST_CASE ("Odd host behaviour doesn't break it", "[host]")
         const auto made = allocationsWhileProcessing.load() - before;
         CHECK (level (buffer) > 0.01f);
         CHECK (made == 0);
+    }
+
+    SECTION ("Huge blocks: no allocation, and the same sound as small ones")
+    {
+        // 30000 samples in one go is far more than the plugin keeps room for. It must split the
+        // work up: with the song playing, so the arp, pump and synced LFO show any slip in time.
+        long made = 0;
+        auto take = [&] (int size) {
+            PluginProcessor plugin;
+            for (auto& [id, v] : std::initializer_list<std::pair<const char*, float>> {
+                     { Params::ID::arpOn, 1.0f }, { Params::ID::pumpOn, 1.0f }, { Params::ID::lfoSync, 1.0f }, { Params::ID::lfoFilter, 0.6f }, { Params::ID::lfoDivision, 1.0f } })
+                render::setParam (plugin, id, v);
+            render::SongPlayHead song;
+            plugin.setPlayHead (&song);
+            plugin.setPlayConfigDetails (0, 2, 48000.0, 256);
+            plugin.prepareToPlay (48000.0, 256);
+            juce::AudioBuffer<float> all (2, 240000);
+            all.clear();
+            for (int start = 0; start < all.getNumSamples(); start += size)
+            {
+                const auto length = std::min (size, all.getNumSamples() - start);
+                juce::AudioBuffer<float> part (all.getArrayOfWritePointers(), 2, start, length);
+                juce::MidiBuffer midi;
+                for (auto [note, on, off] : { std::tuple { 48, 100, 200000 }, { 55, 100, 170000 }, { 60, 25000, 230000 } })
+                {
+                    if (on >= start && on < start + length)
+                        midi.addEvent (juce::MidiMessage::noteOn (1, note, 0.8f), on - start);
+                    if (off >= start && off < start + length)
+                        midi.addEvent (juce::MidiMessage::noteOff (1, note), off - start);
+                }
+                song.ppq = 3.0 + start / 48000.0 * song.bpm / 60.0;
+                const auto before = allocationsWhileProcessing.load();
+                processCounting (plugin, part, midi);
+                made += allocationsWhileProcessing.load() - before;
+            }
+            return all;
+        };
+        const auto small = take (500), huge = take (30000);
+        CHECK (made == 0);
+        double difference = 0.0, sound = 0.0;
+        for (int i = 0; i < small.getNumSamples(); ++i)
+        {
+            const auto a = (double) small.getSample (0, i), b = (double) huge.getSample (0, i);
+            difference += (a - b) * (a - b);
+            sound += a * a;
+        }
+        REQUIRE (sound > 1.0);
+        CHECK (difference < sound * 1.0e-4); // -40 dB
+    }
+
+    SECTION ("A flood of MIDI: no allocation, and nothing left hanging")
+    {
+        for (auto arpOn : { 0.0f, 1.0f })
+        {
+            PluginProcessor plugin;
+            render::setParam (plugin, Params::ID::arpOn, arpOn);
+            plugin.setPlayConfigDetails (0, 2, 48000.0, 512);
+            plugin.prepareToPlay (48000.0, 512);
+            juce::AudioBuffer<float> buffer (2, 512), empty (2, 0);
+            juce::MidiBuffer flood, none;
+            for (int i = 0; i < 20000; ++i) // a stuck controller, or a loop in the MIDI cables
+                flood.addEvent (i % 3 == 0 ? juce::MidiMessage::noteOn (1, i % 128, 0.7f)
+                                : i % 3 == 1 ? juce::MidiMessage::controllerEvent (1, 1, i % 128)
+                                             : juce::MidiMessage::noteOff (1, (i - 2) % 128),
+                                i * 512 / 20000);
+            auto offs = none;
+            for (int n = 0; n < 128; ++n)
+                for (int times = 0; times < 60; ++times)
+                    offs.addEvent (juce::MidiMessage::noteOff (1, n), 10);
+            const auto before = allocationsWhileProcessing.load();
+            for (int b = 0; b < 4; ++b)
+            {
+                auto copy = flood;
+                processCounting (plugin, buffer, copy);
+                copy = flood;
+                processCounting (plugin, empty, copy);
+            }
+            processCounting (plugin, buffer, offs); // more note-offs than there's room for: still all heard
+            CHECK (allocationsWhileProcessing.load() == before);
+            float last = 0.0f;
+            for (int b = 0; b < 400; ++b)
+            {
+                plugin.processBlock (buffer, none);
+                last = level (buffer);
+            }
+            CHECK (last < 1.0e-5f);
+        }
     }
 
     SECTION ("Mono output")
@@ -1206,4 +1294,73 @@ TEST_CASE ("The sound never depends on what the screen's thread is doing", "[hos
         }
     INFO ("first difference " << (double) (firstDifference / 1024) * 512.0 / 48000.0 << " s in");
     CHECK (firstDifference == takes[0].size());
+}
+
+TEST_CASE ("Playing on one thread while the screen does everything on another", "[host][threads]")
+{
+    // A real audio thread, as in a DAW, plays without stopping while the message thread loads
+    // presets, turns knobs, presses Random, clicks keys, reads the scope, and saves and reopens
+    // the project. CI also runs this under ThreadSanitizer, which reports any memory the two
+    // touch at once without a lock or an atomic, even when nothing audible goes wrong.
+    PluginProcessor plugin;
+    plugin.setPlayConfigDetails (0, 2, 48000.0, 256);
+    plugin.prepareToPlay (48000.0, 256);
+
+    std::atomic<bool> stop { false }, allFinite { true };
+    std::atomic<int> blocks { 0 };
+    std::atomic<float> loudest { 0.0f };
+    std::thread audio ([&] {
+        juce::AudioBuffer<float> buffer (2, 256);
+        juce::MidiBuffer midi;
+        for (int b = 0; ! stop.load(); ++b)
+        {
+            midi.clear();
+            if (b % 50 == 0)
+                midi.addEvent (juce::MidiMessage::noteOn (1, 40 + b / 50 % 30, 0.8f), b % 256);
+            if (b % 50 == 45)
+                midi.addEvent (juce::MidiMessage::noteOff (1, 40 + b / 50 % 30), 3);
+            buffer.clear();
+            plugin.processBlock (buffer, midi);
+            const auto peak = buffer.getMagnitude (0, 256);
+            if (! dsp::isFiniteBits (peak))
+                allFinite.store (false);
+            loudest.store (std::max (loudest.load(), peak));
+            ++blocks;
+        }
+    });
+
+    juce::Random random (99);
+    std::vector<float> scope;
+    const auto& parameters = plugin.getParameters();
+    for (int turn = 0; turn < 300; ++turn)
+    {
+        switch (turn % 6)
+        {
+            case 0: plugin.presets.loadFactory (random.nextInt ((int) factoryPresets().size())); break;
+            case 1: parameters[random.nextInt (parameters.size())]->setValueNotifyingHost (random.nextFloat()); break;
+            case 2: plugin.keyboardState.noteOn (1, 60, 0.7f); plugin.keyboardState.noteOff (1, 60, 0.0f); break;
+            case 3: plugin.updateKeyboardDisplay(); plugin.copyScope (scope); break;
+            case 4:
+            {
+                juce::MemoryBlock saved;
+                plugin.getStateInformation (saved);
+                plugin.setStateInformation (saved.getData(), (int) saved.getSize());
+                break;
+            }
+            default:
+                if (turn % 60 == 5)
+                {
+                    plugin.presets.randomise();
+                    plugin.finishMeasuringForTests();
+                }
+                juce::ignoreUnused (plugin.getTailLengthSeconds(), plugin.getActiveVoices(), plugin.getArpNote(), plugin.takeLimiterReductionDb());
+        }
+        std::this_thread::sleep_for (std::chrono::microseconds (random.nextInt (1500)));
+    }
+    stop.store (true);
+    audio.join();
+    CHECK (blocks.load() > 50);
+    CHECK (allFinite.load());
+    CHECK (loudest.load() > 0.01f);
+    CHECK (loudest.load() <= 1.0f);
 }
