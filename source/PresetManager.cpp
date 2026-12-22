@@ -397,12 +397,12 @@ bool PresetManager::saveUser (const juce::String& rawName)
     return true;
 }
 
-void PresetManager::loadEntry (const Entry& e)
+bool PresetManager::loadEntry (const Entry& e)
 {
-    if (e.factoryIndex >= 0)
-        loadFactory (e.factoryIndex);
-    else
-        loadUserFile (e.file);
+    if (e.factoryIndex < 0)
+        return loadUserFile (e.file);
+    loadFactory (e.factoryIndex);
+    return true;
 }
 
 void PresetManager::step (int direction)
@@ -418,7 +418,8 @@ void PresetManager::step (int direction)
 
     const auto count = (int) list.size();
     index = index < 0 ? (direction > 0 ? 0 : count - 1) : (index + direction + count) % count;
-    loadEntry (list[(size_t) index]);
+    for (int tries = 0; tries < count && ! loadEntry (list[(size_t) index]); ++tries) // (skip damaged files)
+        index = (index + direction + count) % count;
 }
 
 void PresetManager::next() { step (1); }

@@ -337,3 +337,17 @@ namespace Params
         return layout;
     }
 }
+
+juce::String Params::withUnit (const juce::String& typed, const juce::String& shown)
+{
+    if (typed.containsAnyOf ("abcdefghijklmnopqrstuvwxyzABCDEFGHIJKLMNOPQRSTUVWXYZ%"))
+        return typed;
+    const auto v = typed.getDoubleValue();
+    if (shown.endsWithIgnoreCase ("ms"))
+        return typed + " ms";
+    if (shown.endsWithIgnoreCase (" s"))
+        return typed + (v > 20.0 ? " ms" : " s");
+    if (shown.endsWithIgnoreCase ("kHz"))
+        return typed + (v > 20.0 ? " Hz" : " kHz");
+    return typed;
+}

@@ -60,7 +60,7 @@ namespace dsp
     public:
         void prepare (float sampleRate);
         void reset();
-        void process (float* left, float* right, int numSamples, float wow, float flutter, float age, bool on);
+        void process (float* left, float* right, int numSamples, float wow, float flutter, float age, bool on, float presetLevelDb);
         void skip (int numSamples);
 
     private:
@@ -74,14 +74,14 @@ namespace dsp
         float wowPhase = 0.0f, flutterPhase = 0.0f, flutterPhase2 = 0.0f;
         float randomTarget = 0.0f, drift = 0.0f;
         int randomCountdown = 0;
-        int toneClock = 0;
+        unsigned toneClock = 0;
         bool started = false;
         Smoother wet, depthWow, depthFlutter, ageAmount;
         // How far the tape has "caught" (0 to 1): the delay and the worn sound grow from nothing
         // when it's switched on, so there's never a mix of dry and late sound (which would swish)
         Smoother engaging, engaged;
         SmoothClipper clip[2];
-        LevelMatcher level;
+        Smoother soundDb; // the preset's level, for the grit's makeup gain
     };
 
     // Echoes locked to the tempo, with optional ping-pong between the left and right
@@ -129,7 +129,7 @@ namespace dsp
         int samplesSinceOff = 0;  // once the lines have been fed silence for their whole length, they're empty
         int quietWrites = 0;      // how long only silence has gone into the lines (while on)
         int staleAge = -1;        // switched back on early: sound this old (or older) is from before
-        int toneClock = 0;
+        unsigned toneClock = 0;
         float tunedTone = -1.0f;
         // A big jump in delay time (a new note value) crossfades from the old echoes to the new
         // ones instead of sliding the pitch; small changes (tempo drifting) just glide
@@ -200,7 +200,7 @@ namespace dsp
         bool hasTail = false;
         int quietRun = 0, emptyAfter = 1; // samples of silence everywhere in the tank, and how many make it empty
         int clearing = -1;   // switched off: emptying the lines one per block (-1 = all empty)
-        int toneClock = 0;
+        unsigned toneClock = 0;
         float tunedTone = -1.0f, damping = 0.5f;
         void clearOneLine (int index);
         static constexpr int lineCount = 14;

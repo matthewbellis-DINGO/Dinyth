@@ -53,6 +53,7 @@ careful user would notice problems; 0 = broken.
 | 7 | 22 Dec 2026 | 9dfa4b0 | 8 | 8 | 9 | 7 | 7 | 6 | 8 | 8 | 7.6 |
 | 8 | 22 Dec 2026 | f596921 | 8.5 | 8.5 | 9 | 8 | 6.5 | 8 | 8 | 9 | 8.2 |
 | 9 | 22 Dec 2026 | 7c18737 | 7.5 | 6.5 | 8.5 | 7.5 | 7 | 7.5 | 8 | 8.5 | 7.6 |
+| 10 | 22 Dec 2026 | b2b8ab8 | 8 | 7.5 | 8.5 | 7 | 8 | 7 | 8 | 8.5 | 7.8 |
 
 ## Listening checklist (Matthew, in Waveform, about 5 minutes)
 

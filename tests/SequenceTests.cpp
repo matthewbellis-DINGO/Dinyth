@@ -5,6 +5,7 @@
 #include <cstdio>
 #include <map>
 #include <set>
+#include <tuple>
 
 // Bugs that only show up in a sequence of things: held until silent and then played again, the
 // pedal plus stealing, edits plus presets, bypassing mid-note. And a long random run that checks
@@ -424,7 +425,7 @@ TEST_CASE ("A held key always sounds, and a key let go of never does", "[sequenc
                     kept.clear();
                     pedal = false;
                     break;
-                case panic: rig.midi.addEvent (juce::MidiMessage::allNotesOff (1), 0); held.clear(); kept.clear(); break;
+                case panic: rig.midi.addEvent (juce::MidiMessage::allNotesOff (1), 0); pedal = false; held.clear(); kept.clear(); break;
                 case arpOn: rig.set (Params::ID::arpOn, 1.0f); arp = true; break;
                 case arpOff: rig.set (Params::ID::arpOn, 0.0f); arp = false; break;
                 case poly: rig.set (Params::ID::voiceMode, 0.0f); mode = 0; break;
@@ -834,4 +835,170 @@ TEST_CASE ("The Random arp plays the same notes every time the song does", "[seq
     const auto first = notes (arp), second = notes (arp);
     CHECK (first == second);
     CHECK (std::set<int> (first.begin(), first.end()).size() == 4);
+}
+
+TEST_CASE ("A held note never sinks or swells because of Drive, whatever came before", "[sequence][levels]")
+{
+    // A loud chord, a rest, then a soft held note: it must sound as it does with nothing before it,
+    // and stay level (Drive, the tape's Age, and Character)
+    auto holdLevel = [] (const char* id, float amount, bool chordFirst) {
+        Rig rig;
+        rig.set (Params::ID::aSustain, 1.0f);
+        rig.set (Params::ID::ampVel, 1.0f);
+        rig.set (Params::ID::vintage, 0.0f);
+        rig.set (Params::ID::voiceMode, 1.0f); // (always starts its wave at the same place)
+        rig.set (Params::ID::subLevel, 0.0f);
+        if (juce::String (id) == Params::ID::driveAmount)
+            rig.set (Params::ID::driveOn, 1.0f);
+        if (juce::String (id) == Params::ID::tapeAge)
+        {
+            rig.set (Params::ID::tapeOn, 1.0f);
+            rig.set (Params::ID::tapeWow, 0.0f);
+            rig.set (Params::ID::tapeFlutter, 0.0f);
+        }
+        rig.set (id, amount);
+        if (chordFirst)
+        {
+            rig.on (48, 1.0f);
+            rig.run (1.0);
+            rig.off (48);
+        }
+        rig.run (1.5);
+        rig.on (57, 0.25f);
+        rig.run (0.3);
+        auto level = [&] {
+            double sum = 0.0;
+            for (auto i = rig.out.size() - 9600; i < rig.out.size(); ++i)
+                sum += (double) rig.out[i] * rig.out[i];
+            return 10.0 * std::log10 (sum / 9600.0);
+        };
+        const auto early = level();
+        rig.run (2.5);
+        return std::pair (early, level());
+    };
+    const std::pair<const char*, float> cases[] = { { Params::ID::driveAmount, 0.3f }, { Params::ID::driveAmount, 1.0f }, { Params::ID::tapeAge, 1.0f }, { Params::ID::macroCharacter, 1.0f } };
+    for (auto [id, amount] : cases)
+    {
+        const auto [freshEarly, freshLate] = holdLevel (id, amount, false);
+        const auto [early, late] = holdLevel (id, amount, true);
+        INFO (id << " " << amount << ": fresh " << freshEarly << " -> " << freshLate << ", after a chord " << early << " -> " << late);
+        CHECK (std::abs (early - freshEarly) < 0.5);
+        CHECK (std::abs (late - freshLate) < 0.5);
+        CHECK (std::abs (early - late) < 1.0);
+    }
+}
+
+TEST_CASE ("A number typed without a unit means what the knob shows", "[sequence]")
+{
+    const std::tuple<const char*, const char*, const char*> cases[] = {
+        { "400", "300 ms", "400 ms" }, { "20", "3 ms", "20 ms" }, { "3.5", "7.0 kHz", "3.5 kHz" }, { "800", "7.0 kHz", "800 Hz" },
+        { "2", "1.20 s", "2 s" }, { "400", "1.20 s", "400 ms" }, { "2 s", "300 ms", "2 s" }, { "50", "30%", "50" }, { "300", "250 Hz", "300" } };
+    for (auto [typed, shown, meant] : cases)
+        CHECK (Params::withUnit (typed, shown) == meant);
+}
+
+TEST_CASE ("A damaged preset file never traps Next and Previous", "[sequence][presets]")
+{
+    const auto folder = juce::File::getSpecialLocation (juce::File::tempDirectory).getNonexistentChildFile ("dinyth-damaged", {});
+    folder.createDirectory();
+    PresetManager::setUserFolderForTests (folder);
+    {
+        PluginProcessor plugin;
+        CHECK (plugin.presets.saveUser ("A"));
+        folder.getChildFile ("B.dinyth").replaceWithText ("<not a preset");
+        CHECK (plugin.presets.saveUser ("C"));
+        plugin.presets.loadUserFile (folder.getChildFile ("A.dinyth"));
+        plugin.presets.next();
+        CHECK (plugin.presets.getCurrentName() == "C");
+        plugin.presets.previous();
+        CHECK (plugin.presets.getCurrentName() == "A");
+    }
+    PresetManager::setUserFolderForTests ({});
+    folder.deleteRecursively();
+}
+
+TEST_CASE ("The synced Random LFO plays the same pattern every time the song does", "[sequence]")
+{
+    struct Head : juce::AudioPlayHead
+    {
+        double ppq = 0.0;
+        juce::Optional<PositionInfo> getPosition() const override
+        {
+            PositionInfo p;
+            p.setBpm (120.0);
+            p.setPpqPosition (ppq);
+            p.setPpqPositionOfLastBarStart (std::floor (ppq / 4.0) * 4.0);
+            p.setTimeSignature (juce::AudioPlayHead::TimeSignature { 4, 4 });
+            p.setIsPlaying (true);
+            return p;
+        }
+    };
+    for (auto division : { 1.0f, 5.0f, 8.0f })
+        for (auto shape : { 5.0f, 6.0f })
+        {
+            Head head;
+            Rig rig;
+            rig.plugin.setPlayHead (&head);
+            rig.set (Params::ID::voiceMode, 1.0f);
+            rig.set (Params::ID::vintage, 0.0f);
+            rig.set (Params::ID::lfoSync, 1.0f);
+            rig.set (Params::ID::lfoDivision, division);
+            rig.set (Params::ID::lfoShape, shape);
+            rig.set (Params::ID::lfoFilter, 0.6f);
+            rig.set (Params::ID::cutoff, 800.0f);
+            rig.set (Params::ID::aSustain, 1.0f);
+            auto pass = [&] {
+                std::vector<double> levels;
+                head.ppq = 8.0;
+                rig.on (45);
+                for (int slice = 0; slice < 80; ++slice)
+                {
+                    const auto at = rig.out.size();
+                    for (int b = 0; b < 10; ++b)
+                    {
+                        rig.run (0.001);
+                        head.ppq += 256.0 / 48000.0 * 2.0;
+                    }
+                    double sum = 0.0;
+                    for (auto i = at; i < rig.out.size(); ++i)
+                        sum += (double) rig.out[i] * rig.out[i];
+                    levels.push_back (10.0 * std::log10 (sum / 2560.0 + 1.0e-9));
+                }
+                rig.off (45);
+                rig.run (1.0);
+                return levels;
+            };
+            const auto first = pass(), second = pass();
+            double most = 0.0, moves = 0.0;
+            for (size_t i = 3; i < first.size(); ++i)
+            {
+                most = std::max (most, std::abs (first[i] - second[i]));
+                moves = std::max (moves, std::abs (first[i] - first[3]));
+            }
+            INFO ("division " << division << ", shape " << shape);
+            CHECK (most < 0.5);
+            CHECK (moves > 0.3);
+            rig.plugin.setPlayHead (nullptr);
+        }
+}
+
+TEST_CASE ("The pedal doesn't stay down after All Notes Off", "[sequence]")
+{
+    for (auto arp : { 0.0f, 1.0f })
+    {
+        Rig rig;
+        rig.set (Params::ID::arpOn, arp);
+        rig.set (Params::ID::aRelease, 0.05f);
+        rig.pedal (true);
+        rig.on (60);
+        rig.run (0.2);
+        rig.off (60);
+        rig.midi.addEvent (juce::MidiMessage::allNotesOff (1), 10);
+        rig.run (0.5);
+        rig.on (64);
+        rig.run (0.2);
+        rig.off (64);
+        rig.run (1.0);
+        CHECK (rig.plugin.getActiveVoices() == 0);
+    }
 }

@@ -145,7 +145,10 @@ namespace dsp
                 if (m.isNoteOn())
                     addPhysical (m.getNoteNumber(), m.getFloatVelocity());
                 else if (m.isAllNotesOff() || m.isAllSoundOff())
+                {
                     physical.clear();
+                    pedalDown = false;
+                }
                 else if (m.isNoteOff())
                     releasePhysical (m.getNoteNumber());
                 output.addEvent (m, juce::jlimit (0, std::max (0, numSamples - 1), metadata.samplePosition));
@@ -415,6 +418,7 @@ namespace dsp
 
     void Arpeggiator::stopAll (int sample)
     {
+        pedalDown = false; // (its release may never come: the song stopped)
         physical.clear();
         playing.clear();
         if (noteOn >= 0)

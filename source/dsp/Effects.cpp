@@ -236,7 +236,7 @@ namespace dsp
         depthFlutter.setTime (0.1f, sampleRate);
         ageAmount.setTime (0.05f, sampleRate);
         engaging.setTime (0.06f, sampleRate);
-        level.prepare (sampleRate);
+        soundDb.setTime (0.02f, sampleRate);
         engaged.setTime (0.06f, sampleRate);
         reset();
     }
@@ -249,7 +249,6 @@ namespace dsp
             t.reset();
         for (auto& c : clip)
             c.reset();
-        level.reset();
         wowNoise.reset();
         drift = 0.0f;
         wet.reset (0.0f);
@@ -277,7 +276,7 @@ namespace dsp
                 advanceWobble();
     }
 
-    void TapeWobble::process (float* left, float* right, int numSamples, float wow, float flutter, float age, bool on)
+    void TapeWobble::process (float* left, float* right, int numSamples, float wow, float flutter, float age, bool on, float presetLevelDb)
     {
         if (! started) // the first block after prepare starts where the settings are, no fade-in
         {
@@ -287,6 +286,7 @@ namespace dsp
             depthWow.reset (3.0f * wow * std::sqrt (wow) * 0.001f * sampleRate);
             depthFlutter.reset (0.3f * flutter * std::sqrt (flutter) * 0.001f * sampleRate);
             ageAmount.reset (age);
+            soundDb.reset (presetLevelDb);
             started = true;
         }
         if (! on && wet.value < 0.0001f && engaging.value < 0.0001f)
@@ -336,6 +336,8 @@ namespace dsp
                     t.setCutoff (toneHz, sampleRate);
             }
             const auto grit = 1.0f + a * 1.5f;
+            const auto rms = soundRms (soundDb.process (presetLevelDb));
+            const auto cleanMakeup = 1.0f / std::sqrt (1.0f + rms * rms);
             float x[2] { left[i], right[i] }, clean[2], y[2];
             for (int ch = 0; ch < 2; ++ch)
             {
@@ -343,7 +345,8 @@ namespace dsp
                 clean[ch] = tone[ch].process (line[ch].read (delay));
                 y[ch] = clip[ch].process (clean[ch] * grit);
             }
-            const auto makeup = level.process (clean[0] * clean[0] + clean[1] * clean[1], y[0] * y[0] + y[1] * y[1]);
+            // (matched to how loud this sound is; clean, there's nothing to make up)
+            const auto makeup = driveMakeup (grit, rms) * cleanMakeup;
             left[i] = x[0] + (y[0] * makeup - x[0]) * w;
             right[i] = x[1] + (y[1] * makeup - x[1]) * w;
         }
@@ -951,7 +954,7 @@ namespace dsp
         const auto wow = juce::jlimit (0.0f, 1.0f, (p.tapeOn ? p.tapeWow : 0.0f) + 0.5f * character);
         const auto flutter = juce::jlimit (0.0f, 1.0f, (p.tapeOn ? p.tapeFlutter : 0.0f) + 0.3f * character);
         const auto age = juce::jlimit (0.0f, 1.0f, (p.tapeOn ? p.tapeAge : 0.0f) + 0.4f * character);
-        tape.process (left, right, numSamples, wow, flutter, age, tapeActive);
+        tape.process (left, right, numSamples, wow, flutter, age, tapeActive, p.presetLevelDb);
 
         // The preset's own level goes on before the delay and reverb: what still rings from the
         // last preset keeps the level it had

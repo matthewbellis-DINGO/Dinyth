@@ -147,6 +147,10 @@ namespace Params
         return beats[juce::jlimit (0, 2, index)];
     }
 
+    // What someone means by a number typed without a unit: the unit the knob is showing, unless
+    // that would make no sense (400 on a knob showing 1.20 s is 400 ms)
+    juce::String withUnit (const juce::String& typed, const juce::String& shown);
+
     // Shared mappings from knob position to the real value (DSP and display both use these)
     inline float hpfHz (float normalised) { return 20.0f * std::pow (50.0f, normalised); } // 20 Hz to 1 kHz
     inline bool hpfIsOff (float normalised) { return normalised < 0.005f; }

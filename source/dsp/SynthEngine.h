@@ -276,11 +276,11 @@ namespace dsp
         OnePoleHighpass hpf[2];
         OnePoleLowpass driveTone[2];
         SmoothClipper driveClip[2];
-        LevelMatcher driveLevel;
+        Smoother driveSoundDb; // the preset's level, for Drive's makeup gain
         bool quiet = false; // no voices, and nothing left in the high-pass, drive or downsampling filters
         Smoother driveAmount, driveMix, hpfKnob, driveToneKnob;
         float tunedHpf = -1.0f, tunedDriveTone = -1.0f;
-        int filterClock = 0;
+        unsigned filterClock = 0;
 
         TempoInfo blockTempo;
         int blockStartSample = 0;

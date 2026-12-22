@@ -128,26 +128,24 @@ namespace dsp
         }
     };
 
-    // Keeps an effect that adds gain (drive, tape) as loud as what went into it, whether the sound
-    // is quiet or loud. It averages both over about 0.3 s, so the squash inside a note stays.
-    struct LevelMatcher
-    {
-        float in = 0.0f, out = 0.0f, coef = 0.001f;
-        void prepare (float sampleRate) { coef = 1.0f - std::exp (-1.0f / (0.3f * sampleRate)); }
-        void reset() { in = out = 0.0f; }
-        // The power going in and coming out now; returns the gain that matches them
-        float process (float powerIn, float powerOut)
-        {
-            if (powerIn + powerOut > 1.0e-10f) // (silence between notes teaches it nothing)
-            {
-                in += (powerIn - in) * coef;
-                out += (powerOut - out) * coef;
-            }
-            return std::min (4.0f, std::max (0.05f, std::sqrt ((in + 1.0e-10f) / (out + 1.0e-10f))));
-        }
-    };
-
     inline float dbToGain (float db) { return std::pow (10.0f, db * 0.05f); }
+
+    // How loud a sound is before Drive and the tape, as an average (RMS). Every preset has a hidden
+    // level that brings it to the same loudness, so the level says how loud it was without it.
+    inline float soundRms (float presetLevelDb)
+    {
+        const auto level = isFiniteBits (presetLevelDb) ? std::min (24.0f, std::max (-30.0f, presetLevelDb)) : 0.0f;
+        return dbToGain (-21.5f - level);
+    }
+
+    // The gain that brings a sound of this loudness back to where it was after `gain` and the soft
+    // clipper. A fixed number for each sound: it never listens and adjusts, so notes don't sink or
+    // swell, and what you played before never matters.
+    inline float driveMakeup (float gain, float rms)
+    {
+        const auto x = 1.2f * gain * rms; // (1.2: fits the factory sounds best, real waves being peakier than the sum)
+        return std::sqrt (1.0f + x * x) / gain;
+    }
 
     // A tiny, fast random number generator (xorshift32): the same seed always gives the same numbers
     struct Random

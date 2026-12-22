@@ -123,7 +123,7 @@ struct PluginProcessor::Measurer : juce::Thread, juce::Timer
                 continue;
             }
             const auto wanted = isLatest (job); // a newer press makes this one pointless
-            const auto level = wanted ? measureWith (*meter, job.values, job.tooQuietBy) : 0.0f;
+            const auto level = wanted ? measureWith (*meter, job.values, job.tooQuietBy, [this] { return threadShouldExit(); }) : 0.0f;
             const juce::ScopedLock sl (lock);
             if (wanted)
                 done.push_back ({ std::move (job), level });
@@ -153,9 +153,10 @@ PluginProcessor::PluginProcessor() : PluginProcessor (MeterTag {})
         job.name = name;
         job.soundVersion = presets.getCurrentVersion();
         job.tries = std::exchange (randomTry, 0);
+        if (measurer == nullptr) // (made on the first press: most Dinyths never need one)
+            measurer = std::make_unique<Measurer> (*this);
         measurer->request (std::move (job));
     };
-    measurer = std::make_unique<Measurer> (*this);
 }
 
 PluginProcessor::PluginProcessor (MeterTag)
@@ -192,6 +193,8 @@ void PluginProcessor::applyMeasurements()
 
 void PluginProcessor::finishMeasuringForTests()
 {
+    if (measurer == nullptr)
+        return;
     const auto giveUp = juce::Time::getMillisecondCounterHiRes() + 30000.0;
     while (juce::Time::getMillisecondCounterHiRes() < giveUp)
     {
@@ -203,7 +206,8 @@ void PluginProcessor::finishMeasuringForTests()
     }
 }
 
-float PluginProcessor::measureWith (PluginProcessor& meter, const PresetManager::Values& values, float& tooQuietBy)
+float PluginProcessor::measureWith (PluginProcessor& meter, const PresetManager::Values& values, float& tooQuietBy,
+                                    const std::function<bool()>& giveUp)
 {
     tooQuietBy = 0.0f;
     // Plays the test phrase through the private copy and works out the level that puts it at
@@ -211,14 +215,15 @@ float PluginProcessor::measureWith (PluginProcessor& meter, const PresetManager:
     // miss the top octave, and with it some of a bright sound's peaks)
     constexpr double rate = 48000.0;
     constexpr int block = 512;
-    const auto startLevel = PresetManager::defaultLevelDb();
+    auto startLevel = PresetManager::defaultLevelDb();
     meter.presets.applyForMeasuring (values, startLevel);
     auto play = [&] (const std::vector<LevelMeter::Note>& notes, double seconds, const std::vector<double>& silenceAt = {}) {
         meter.setPlayConfigDetails (0, 2, rate, block);
         meter.prepareToPlay (rate, block);
         const auto total = (int) (seconds * rate);
         juce::AudioBuffer<float> audio (2, total), buffer (2, block);
-        for (int start = 0; start < total; start += block)
+        audio.clear();
+        for (int start = 0; start < total && ! giveUp(); start += block) // (Dinyth may be closing)
         {
             const auto length = std::min (block, total - start);
             juce::MidiBuffer midi;
@@ -250,6 +255,16 @@ float PluginProcessor::measureWith (PluginProcessor& meter, const PresetManager:
     if (loudness < -90.0)
         return startLevel; // silent (shouldn't happen): leave it alone
     auto level = startLevel + (float) (LevelMeter::targetDb - loudness);
+    // Drive and the tape use the level (it tells them how loud the sound is): measure again with it
+    for (int again = 0; again < 2; ++again)
+    {
+        startLevel = PresetManager::safeLevel (level);
+        meter.presets.applyForMeasuring (values, startLevel);
+        const auto now = LevelMeter::loudestDb (play (LevelMeter::phrase(), 4.0), rate);
+        level = startLevel + (float) (LevelMeter::targetDb - now);
+        if (std::abs (level - startLevel) < 0.2f)
+            break;
+    }
 
     // ...but never so loud that a full 8-note chord at full velocity needs the limiter. Each
     // note starts somewhere new in its wave, and how they line up changes the chord's peak, so

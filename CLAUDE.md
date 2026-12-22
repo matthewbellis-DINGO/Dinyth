@@ -181,6 +181,9 @@ ceiling 0.966). The oversampler and limiter delays are reported to the host as l
   would allocate.
 - The arp and the synth both count how many places hold a key: hand over every count (arp on, arp
   off, Poly/Mono). Turning the arp off leaves the held chord playing.
+- All Notes Off lets the sustain pedal go too: its release may never come once the song stops.
+- What's random and follows the song (Random arp, synced Random LFO) is worked out from the song
+  position, so an export matches what you heard.
 - Tempo and song position are checked on the way in, like the settings.
 - Bypass: 5 ms fade, then silence; coming back, voices stop at once (the output was silent), the arp lets go and
   the effects forget their tails.
@@ -207,8 +210,9 @@ ceiling 0.966). The oversampler and limiter delays are reported to the host as l
   reset to defaults first (the audio thread would hear Init for a block).
 - A preset change never makes ringing echoes jump: the preset's level goes on before the delay and
   reverb, and turning their Mix up only lets more in (`MixSplit`). A test tries every preset.
-- Drive and the tape's grit match the loudness going in (`LevelMatcher`, over 0.3 s), so they
-  colour a quiet sound without making it 9 dB louder.
+- Drive and the tape's grit have a fixed makeup gain per sound (`driveMakeup`), worked out from the
+  preset's hidden level: that says how loud the sound is. Never an automatic one that listens: that
+  made held notes sink, depending on what was played before (round 10).
 - The arp starts on the first key at once; if the rest of a strummed chord lands within 40 ms and
   shows that was the wrong note to start on, it swaps (`fixFirstNote`).
 - The audio thread never allocates (HostTests checks it). The LFO, pump and delay crossfade

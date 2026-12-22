@@ -485,7 +485,7 @@ namespace dsp
         smoothChunk = std::pow (smoothPerSample, (float) chunkSize);
         bendPerSample = std::exp (-1.0f / (0.005f * osRate));
         lfoSmooth.setCutoff (300.0f, osRate);
-        driveLevel.prepare (osRate);
+        driveSoundDb.setTime (0.02f, osRate);
 
         // What only depends on the sample rate
         chunk.sampleRate = osRate;
@@ -527,7 +527,6 @@ namespace dsp
             t.reset();
         for (auto& c : driveClip)
             c.reset();
-        driveLevel.reset();
         quiet = false;
         firstChunk = true;
         firstSlice = true;
@@ -638,6 +637,7 @@ namespace dsp
             hpfKnob.reset (params.hpf);
             driveToneKnob.reset (params.driveTone);
             driveMix.reset (driveWanted ? 1.0f : 0.0f);
+            driveSoundDb.reset (params.presetLevelDb);
             driveAmount.reset (amountTarget);
             firstSlice = false;
         }
@@ -665,7 +665,7 @@ namespace dsp
 
         if (driveWanted || driveMix.value > 0.0001f)
         {
-            float shapedFor = -1.0f, gain = 1.0f, bias = 0.0f, offset = 0.0f;
+            float shapedFor = -1.0f, matchedFor = -1000.0f, gain = 1.0f, bias = 0.0f, makeup = 1.0f, offset = 0.0f;
             for (int i = 0; i < osLength; ++i)
             {
                 hpfKnob.process (params.hpf);
@@ -679,6 +679,13 @@ namespace dsp
                     gain = 1.0f + 12.0f * std::pow (amount, 1.3f);
                     bias = 0.15f * amount;
                     offset = softClip (bias);
+                    matchedFor = -1000.0f;
+                }
+                const auto soundDb = driveSoundDb.process (params.presetLevelDb);
+                if (std::abs (soundDb - matchedFor) > 0.001f)
+                {
+                    matchedFor = soundDb;
+                    makeup = driveMakeup (gain, soundRms (soundDb) * 3.0f); // (before the x0.33 headroom)
                 }
 
                 float x[2], driven[2];
@@ -687,7 +694,6 @@ namespace dsp
                     x[ch] = hpf[ch].process ((ch == 0 ? osLeft : osRight)[i]);
                     driven[ch] = driveTone[ch].process (driveClip[ch].process (x[ch] * gain + bias) - offset);
                 }
-                const auto makeup = driveLevel.process (x[0] * x[0] + x[1] * x[1], driven[0] * driven[0] + driven[1] * driven[1]);
                 osLeft[i] = x[0] + (driven[0] * makeup - x[0]) * mixAmount;
                 osRight[i] = x[1] + (driven[1] * makeup - x[1]) * mixAmount;
             }
@@ -900,13 +906,16 @@ namespace dsp
                 // Bar cycles count from the bar number; note values from the song's start
                 // (our own clock's bars simply start at beat 0)
                 const auto position = bars > 0 && tempo.isPlaying ? (double) (tempo.barCount % bars) * tempo.beatsPerBar + (ppq - tempo.barStartPpq) : ppq;
-                if (lfo.setPhase (std::fmod (position / cycleBeats, 1.0)))
+                // (which cycle of the song this is, for the random shapes; before bar 1 they run free)
+                const auto wholeCycles = tempo.isPlaying ? (bars > 0 ? (long long) tempo.barCount / bars : (long long) std::floor (position / cycleBeats)) : -1LL;
+                if (lfo.setPhase (std::fmod (position / cycleBeats, 1.0), wholeCycles))
                     startBlend (divisionChanged ? 0.08f : 0.008f); // the song looped, jumped or started, or a new division
             }
         }
         else
         {
             step = (double) p.lfoRate / osRate;
+            lfo.cycle = -1;
         }
 
         const auto bendStart = bend.value;
@@ -1255,6 +1264,7 @@ namespace dsp
 
     void SynthEngine::allNotesOff (bool hard)
     {
+        sustainPedal = false; // (the pedal's release may never come: the song stopped)
         // "Hard" (All Sound Off) is still a 5 ms fade: a cut to zero would click
         for (auto& v : voices)
         {

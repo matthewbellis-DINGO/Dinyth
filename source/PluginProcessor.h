@@ -94,7 +94,8 @@ private:
     struct Measurer;
     // The level that makes a sound as loud as the factory ones; `tooQuietBy`: how far under it
     // still is (dB), if big chords leave no room to turn it up
-    static float measureWith (PluginProcessor& meter, const PresetManager::Values& values, float& tooQuietBy);
+    static float measureWith (PluginProcessor& meter, const PresetManager::Values& values, float& tooQuietBy,
+                              const std::function<bool()>& giveUp);
     int randomTry = 0; // a Random sound that would come out too quiet is thrown away for another
     void applyMeasurements(); // on the screen's thread
 

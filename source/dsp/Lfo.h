@@ -16,6 +16,7 @@ namespace dsp
         float fadeOutStep = 0.0f;   // > 0 while fading down quickly before a new fade-in
         float lastRandom = 0.0f, nextRandom = 0.0f;
         Random random { 0x5eed1234u };
+        long long cycle = -1;       // which cycle of the song this is (-1: running free)
 
         void restart()
         {
@@ -44,8 +45,7 @@ namespace dsp
             if (phase >= 1.0)
             {
                 phase -= std::floor (phase);
-                lastRandom = nextRandom;
-                nextRandom = random.bipolar();
+                nextCycle();
             }
             if (fadeOutStep > 0.0f)
             {
@@ -61,9 +61,24 @@ namespace dsp
             return valueAt (shape);
         }
 
+        // The random shapes' next value. Following the song (cycle >= 0), it belongs to that cycle of
+        // the song: the same bars always get the same pattern, so an export matches what you heard.
+        void nextCycle()
+        {
+            lastRandom = nextRandom;
+            nextRandom = cycle >= 0 ? randomFor (++cycle) : random.bipolar();
+        }
+        static float randomFor (long long cycleNumber)
+        {
+            Random r (0x9e3779b9u * (uint32_t) (cycleNumber + 77) ^ 0x5eed1234u);
+            for (int i = 0; i < 4; ++i)
+                r.next();
+            return r.bipolar();
+        }
+
         // Puts the phase at a set place (used to lock to the song position). Returns true if
         // that was a jump rather than a small correction (the song looped, jumped or started).
-        bool setPhase (double newPhase)
+        bool setPhase (double newPhase, long long cycleNow = -1)
         {
             newPhase -= std::floor (newPhase);
             auto difference = newPhase - phase;
@@ -76,10 +91,17 @@ namespace dsp
                 return false;
             if (newPhase < phase - 0.5) // wrapped round
             {
-                lastRandom = nextRandom;
-                nextRandom = random.bipolar();
+                nextCycle();
             }
             phase = newPhase;
+            if (cycleNow >= 0 && cycleNow != cycle)
+            {
+                cycle = cycleNow;
+                lastRandom = randomFor (cycle - 1);
+                nextRandom = randomFor (cycle);
+            }
+            else if (cycleNow < 0)
+                cycle = -1;
             return jump;
         }
 

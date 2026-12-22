@@ -1234,7 +1234,7 @@ TEST_CASE ("Switching the tape on or off doesn't swish", "[quality]")
                     b.setSample (0, i, x);
                     b.setSample (1, i, x);
                 }
-                tape.process (b.getWritePointer (0), b.getWritePointer (1), 64, wow, 0.2f, 0.0f, block >= 750 && block < 1500);
+                tape.process (b.getWritePointer (0), b.getWritePointer (1), 64, wow, 0.2f, 0.0f, block >= 750 && block < 1500, 0.0f);
                 for (int i = 0; i < 64; ++i)
                 {
                     sum += b.getSample (0, i) * b.getSample (0, i);

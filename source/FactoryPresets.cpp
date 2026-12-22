@@ -38,7 +38,7 @@ const std::vector<FactoryPreset>& factoryPresets()
             { aAttack, 0.25f }, { aDecay, 2.0f }, { aSustain, 0.6f }, { aRelease, 0.6f },
             { lfoPitch, 0.09f }, { lfoRate, 2.2f }, { chorusMode, 2.0f },
             { driveOn, 1.0f }, { driveAmount, 0.15f },
-            { reverbOn, 1.0f }, { reverbSize, 0.92f }, { reverbMix, 0.38f } }, -7.0f },
+            { reverbOn, 1.0f }, { reverbSize, 0.92f }, { reverbMix, 0.38f } }, -5.8f },
 
         // The thin, whistly bridge pad: one saw, resonant filter, high-pass, chorus and big reverb
         { "Bridge Pad", "Tame", { { cutoff, 160.0f }, { resonance, 0.42f }, { filterEnv, 0.5f }, { hpfCutoff, 0.5f },
@@ -145,7 +145,7 @@ const std::vector<FactoryPreset>& factoryPresets()
         { "Drone Organ", "Keys", { { pulseLevel, 0.8f }, { subLevel, 0.7f }, { cutoff, 3200.0f }, { resonance, 0.0f },
             { filterEnv, 0.0f }, { keyTrack, 0.0f }, { aAttack, 0.008f }, { aRelease, 0.12f },
             { ampVel, 0.0f }, { chorusMode, 3.0f }, { driveOn, 1.0f }, { driveAmount, 0.2f },
-            { reverbOn, 1.0f }, { reverbMix, 0.15f } }, -9.4f },
+            { reverbOn, 1.0f }, { reverbMix, 0.15f } }, -8.3f },
 
         { "Harpsi Pluck", "Keys", { { sawLevel, 0.6f }, { pulseLevel, 0.8f }, { pulseWidth, 0.75f }, { oscOctave, 3.0f },
             { cutoff, 2000.0f }, { filterEnv, 0.4f }, { fDecay, 0.3f }, { fSustain, 0.1f },
@@ -172,7 +172,7 @@ const std::vector<FactoryPreset>& factoryPresets()
         { "Wah Lead", "Leads", { { voiceMode, 1.0f }, { pulseLevel, 0.5f }, { cutoff, 500.0f }, { resonance, 0.55f },
             { filterEnv, 0.55f }, { fAttack, 0.08f }, { fDecay, 0.5f }, { fSustain, 0.3f },
             { filterVel, 0.6f }, { aRelease, 0.15f }, { driveOn, 1.0f }, { driveAmount, 0.35f },
-            { delayOn, 1.0f }, { delayMix, 0.18f } }, 3.6f },
+            { delayOn, 1.0f }, { delayMix, 0.18f } }, 3.4f },
 
         //======================================================================== Bass
         { "Juno Sub Bass", "Bass", { { oscOctave, 1.0f }, { sawLevel, 0.4f }, { subLevel, 1.0f }, { cutoff, 320.0f },
@@ -187,7 +187,7 @@ const std::vector<FactoryPreset>& factoryPresets()
         { "Acid Line", "Bass", { { cutoff, 260.0f }, { resonance, 0.82f }, { filterEnv, 0.7f }, { fDecay, 0.22f }, { fSustain, 0.0f },
             { filterVel, 0.5f }, { aRelease, 0.08f }, { voiceMode, 2.0f }, { glide, 0.3f },
             { filterDrive, 0.6f }, { driveOn, 1.0f }, { driveAmount, 0.35f },
-            { delayOn, 1.0f }, { delayTime, 3.0f }, { delayMix, 0.15f } }, -0.5f },
+            { delayOn, 1.0f }, { delayTime, 3.0f }, { delayMix, 0.15f } }, -2.0f },
 
         // A short, round bass for 4/4 house, pumping to the beat
         { "Rolling House", "Bass", { { oscOctave, 1.0f }, { subLevel, 0.7f }, { cutoff, 420.0f }, { resonance, 0.2f },
@@ -199,7 +199,7 @@ const std::vector<FactoryPreset>& factoryPresets()
         { "Reese", "Bass", { { oscOctave, 1.0f }, { uniVoices, 1.0f }, { uniDetune, 0.4f }, { uniWidth, 0.3f },
             { cutoff, 900.0f }, { resonance, 0.15f }, { filterEnv, 0.0f }, { aRelease, 0.15f },
             { voiceMode, 2.0f }, { filterDrive, 0.5f }, { driveOn, 1.0f }, { driveAmount, 0.3f },
-            { phaserOn, 1.0f }, { phaserRate, 0.1f }, { phaserMix, 0.35f } }, -1.0f },
+            { phaserOn, 1.0f }, { phaserRate, 0.1f }, { phaserMix, 0.35f } }, -1.6f },
 
         // The filter wobbles in 1/8ths, locked to the song
         { "Wobble Bass", "Bass", { { oscOctave, 1.0f }, { subLevel, 0.6f }, { cutoff, 180.0f }, { resonance, 0.45f },
@@ -241,7 +241,7 @@ const std::vector<FactoryPreset>& factoryPresets()
         // Each note starts two octaves up and dives: pew pew
         { "Laser Zap", "FX", { { pEnvAmount, 23.4f }, { pEnvDecay, 0.09f }, { cutoff, 5000.0f }, { resonance, 0.3f },
             { aDecay, 0.35f }, { aSustain, 0.0f }, { aRelease, 0.2f },
-            { delayOn, 1.0f }, { delayTime, 2.0f }, { delayFeedback, 0.45f }, { delayMix, 0.3f } }, 2.3f },
+            { delayOn, 1.0f }, { delayTime, 2.0f }, { delayFeedback, 0.45f }, { delayMix, 0.3f } }, 2.8f },
 
         // A slow, wide pitch sweep up and down
         { "Siren", "FX", { { voiceMode, 1.0f }, { lfoShape, 0.0f }, { lfoRate, 0.4f }, { lfoPitch, 0.7f },

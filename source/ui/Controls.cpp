@@ -104,10 +104,12 @@ void Knob::finishTyping (bool keep)
 {
     if (typing == nullptr)
         return;
-    const auto text = typing->getText().trim();
+    const auto shown = slider.getTextFromValue (slider.getValue());
+    const auto typed = typing->getText().trim();
+    const auto text = typed.isEmpty() ? typed : Params::withUnit (typed, shown);
     typing.reset();
     repaint();
-    if (! keep || text.isEmpty() || text == slider.getTextFromValue (slider.getValue()))
+    if (! keep || text.isEmpty() || text == shown)
         return;
     const auto position = juce::jlimit (0.0f, 1.0f, param->getValueForText (text));
     // Words that aren't a value ("loud") change nothing

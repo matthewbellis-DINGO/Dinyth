@@ -49,7 +49,7 @@ public:
     juce::StringArray categories() const;
 
     void loadInit();
-    void loadEntry (const Entry&);
+    bool loadEntry (const Entry&); // false: the file can't be read (nothing changes)
     void loadFactory (int index);
     bool loadUserFile (const juce::File&);
     bool saveUser (const juce::String& name);
