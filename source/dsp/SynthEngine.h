@@ -124,7 +124,8 @@ namespace dsp
         DecayEnvelope pitchEnv;
         OnePoleLowpass noiseTone;
         Random random;      // for the analogue wander and the start phases
-        Random noiseSource; // separate, so the noise never changes the other random choices
+        Random noiseSource;
+        uint32_t noiseIndex = 0, noiseStarts = 0; // which voice, and how many notes it has started // separate, so the noise never changes the other random choices
 
         float velocity = 1.0f;
         // Velocity glides over 3 ms when a sounding voice is retriggered at a new velocity

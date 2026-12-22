@@ -8,6 +8,8 @@ namespace dsp
     {
         random = Random (0x9e3779b9u * (uint32_t) (index + 1));
         noiseSource = Random (0x85ebca6bu * (uint32_t) (index + 1));
+        noiseIndex = (uint32_t) index;
+        noiseStarts = 0;
         // Each voice is a little different, like the parts in an old synth
         driftPitch = random.bipolar();
         driftCutoff = random.bipolar();
@@ -39,6 +41,10 @@ namespace dsp
             // A free voice starts from nothing: its filter envelope too, even if it was still
             // letting go after the amp had finished (or a used voice would start brighter)
             filterEnv.kill();
+            // Each note gets its own stretch of noise, picked by its number: how long the noise ran
+            // before (which depends on the host's buffer size) never matters
+            noiseSource = Random (0x85ebca6bu * (++noiseStarts * 16u + noiseIndex + 1u));
+            noiseTone.reset();
             for (auto& l : ladder)
                 l.reset();
             for (auto& s : svf)

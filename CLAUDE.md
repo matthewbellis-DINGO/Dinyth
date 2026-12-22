@@ -128,7 +128,7 @@ ceiling 0.966). The oversampler and limiter delays are reported to the host as l
   a voice never sticks; the on-screen keyboard both ways; and a chaos run.
 - `LevelTests.cpp` ([levels]): every preset within 1 dB of the loudness target and never
   limited on the test phrase; an 8-note full-velocity chord limited by < 0.5 dB; Volume never
-  moved by presets; reported latency = measured; tail length covers the ringing.
+  moved by presets; no two presets near-copies; reported latency = measured; tail length covers the ringing.
   `[reference]` compares every preset with `tests/reference/presets.csv` (loudness, peak,
   brightness, limiting); `DINYTH_UPDATE_REFERENCE=1` rewrites it, only in a commit that says
   REFERENCE CHANGE.
@@ -210,6 +210,8 @@ ceiling 0.966). The oversampler and limiter delays are reported to the host as l
   reset to defaults first (the audio thread would hear Init for a block).
 - A preset change never makes ringing echoes jump: the preset's level goes on before the delay and
   reverb, and turning their Mix up only lets more in (`MixSplit`). A test tries every preset.
+- Each note's noise comes from its own number (`noiseStarts`), never from where the noise had got to:
+  that depended on the host's buffer size.
 - Drive and the tape's grit have a fixed makeup gain per sound (`driveMakeup`), worked out from the
   preset's hidden level: that says how loud the sound is. Never an automatic one that listens: that
   made held notes sink, depending on what was played before (round 10).

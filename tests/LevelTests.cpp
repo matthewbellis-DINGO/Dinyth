@@ -1,5 +1,6 @@
 #include "helpers/render_helpers.h"
 #include <catch2/catch_test_macros.hpp>
+#include <juce_dsp/juce_dsp.h>
 #include <cstdio>
 
 // Levels and timing the host relies on: preset loudness, headroom for full chords, the Volume
@@ -304,4 +305,65 @@ TEST_CASE ("Random sounds come out about as loud as the factory sounds", "[level
     std::printf ("[levels] 24 Random sounds: from %.1f to %.1f dB (target %.1f); the slowest press held the screen %.1f ms\n",
                  lowest, highest, targetLoudness, slowest);
     CHECK (slowest < 20.0); // the screen (and the host's screen) never waits for the measuring
+}
+
+TEST_CASE ("No two presets are near-copies of each other", "[levels][presets]")
+{
+    // Each preset's fingerprint: how loud 24 bands (30 Hz to 12 kHz) are in three parts of the
+    // test phrase. Two presets' distance is the average difference, in dB (each band below
+    // -50 dB of the loudest counts as -50). It can't judge taste, only catch filler.
+    constexpr int bands = 24, parts = 3;
+    std::vector<std::array<float, bands * parts>> prints;
+    for (int i = 0; i < (int) factoryPresets().size(); ++i)
+    {
+        PluginProcessor plugin;
+        plugin.presets.loadFactory (i);
+        auto r = render::play (plugin, render::phrase(), 4.0);
+        std::array<float, bands * parts> print {};
+        juce::dsp::FFT fft (13);
+        std::vector<float> data (16384);
+        juce::dsp::WindowingFunction<float> window (8192, juce::dsp::WindowingFunction<float>::hann);
+        for (int part = 0; part < parts; ++part)
+        {
+            std::array<double, bands> energy {};
+            const auto length = r.audio.getNumSamples() / parts;
+            for (int start = part * length; start + 8192 <= (part + 1) * length; start += 4096)
+            {
+                std::fill (data.begin(), data.end(), 0.0f);
+                for (int k = 0; k < 8192; ++k)
+                    data[(size_t) k] = 0.5f * (r.audio.getSample (0, start + k) + r.audio.getSample (1, start + k));
+                window.multiplyWithWindowingTable (data.data(), 8192);
+                fft.performFrequencyOnlyForwardTransform (data.data(), true);
+                for (int k = 4; k < 4096; ++k)
+                {
+                    const auto band = (int) (std::log2 (k * 48000.0 / 8192.0 / 30.0) * bands / std::log2 (400.0));
+                    if (band >= 0 && band < bands)
+                        energy[(size_t) band] += (double) data[(size_t) k] * data[(size_t) k];
+                }
+            }
+            for (int b = 0; b < bands; ++b)
+                print[(size_t) (part * bands + b)] = (float) (10.0 * std::log10 (energy[(size_t) b] + 1.0e-12));
+        }
+        const auto top = *std::max_element (print.begin(), print.end());
+        for (auto& v : print)
+            v = std::max (-50.0f, v - top);
+        prints.push_back (print);
+    }
+    struct Pair { float distance; juce::String names; };
+    std::vector<Pair> pairs;
+    for (size_t a = 0; a < prints.size(); ++a)
+        for (size_t b = a + 1; b < prints.size(); ++b)
+        {
+            if (a == 0)
+                continue; // Init is a plain starting point: simple sounds are allowed to be near it
+            float sum = 0.0f;
+            for (size_t k = 0; k < prints[a].size(); ++k)
+                sum += std::abs (prints[a][k] - prints[b][k]);
+            pairs.push_back ({ sum / (float) prints[a].size(), factoryPresets()[a].name + " / " + factoryPresets()[b].name });
+        }
+    std::sort (pairs.begin(), pairs.end(), [] (const Pair& a, const Pair& b) { return a.distance < b.distance; });
+    for (int i = 0; i < 12; ++i)
+        std::printf ("[levels] most alike: %.2f dB apart, %s\n", (double) pairs[(size_t) i].distance, pairs[(size_t) i].names.toRawUTF8());
+    INFO (pairs.front().names);
+    CHECK (pairs.front().distance > 2.4f);
 }

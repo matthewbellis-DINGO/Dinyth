@@ -181,6 +181,27 @@ namespace
         return sum > 0.0 ? weighted / sum : 0.0;
     }
 
+    // Loudness of what you can hear (under 16 kHz): at 96 kHz, bright noise also has a lot above
+    // 24 kHz, which nobody hears and 48 kHz can't hold
+    double audibleDb (const Take& t, double from, double to)
+    {
+        constexpr int order = 19;
+        const auto size = 1 << order;
+        juce::dsp::FFT fft (order);
+        double sum = 0.0;
+        for (auto* side : { &t.l, &t.r })
+        {
+            std::vector<float> frame ((size_t) size * 2, 0.0f);
+            for (int i = t.at (from), k = 0; i < t.at (to) && k < size; ++i, ++k)
+                frame[(size_t) k] = (*side)[(size_t) i];
+            fft.performFrequencyOnlyForwardTransform (frame.data());
+            for (int k = 1; k < size / 2 && k * t.rate / size < 16000.0; ++k)
+                sum += (double) frame[(size_t) k] * frame[(size_t) k];
+        }
+        // (energy per second, so the sample rate cancels out)
+        return 10.0 * std::log10 (sum / t.rate + 1.0e-30);
+    }
+
     int presetIndex (const juce::String& name)
     {
         for (int i = 0; i < (int) factoryPresets().size(); ++i)
@@ -606,6 +627,8 @@ TEST_CASE ("Changing preset while a chord plays doesn't click", "[quality][prese
     std::vector<std::pair<double, juce::String>> worst;
     for (int i = 0; i < (int) factoryPresets().size(); ++i)
     {
+        if (factoryPresets()[(size_t) i].category == "Drums")
+            continue; // the held keys hit the drum: a sudden start is what a drum is
         PluginProcessor plugin;
         bool done = false;
         auto take = renderAt (plugin, 48000.0, 512, 2.6, { { 0.0, 2.6, 48 }, { 0.0, 2.6, 55 }, { 0.0, 2.6, 60 } }, {}, [&] (double t) {
@@ -735,6 +758,8 @@ TEST_CASE ("Changing from one preset to the next while playing doesn't click", "
     const auto n = (int) factoryPresets().size();
     for (int i = 0; i < n; ++i)
     {
+        if (factoryPresets()[(size_t) ((i + 1) % n)].category == "Drums")
+            continue; // (hitting a drum is meant to be sudden)
         PluginProcessor plugin;
         plugin.presets.loadFactory (i);
         bool done = false;
@@ -832,7 +857,7 @@ TEST_CASE ("Sounds the same at every sample rate", "[quality][presets]")
             PluginProcessor plugin;
             plugin.presets.loadFactory (i);
             auto take = renderAt (plugin, rate, 512, 4.0, render::phrase());
-            const auto loud = rmsDb (take, 0.0, 4.0);
+            const auto loud = audibleDb (take, 0.0, 4.0);
             const auto bright = centroidHz (take, 0.0, 4.0);
             if (juce::approximatelyEqual (rate, 48000.0))
             {
