@@ -37,7 +37,7 @@ namespace dsp
             fadeOutStep = fade > 0.0f ? 1.0f / (0.008f * sampleRate) : 0.0f;
         }
 
-        // Advances by phaseStep and returns -1 to 1 (already scaled by the fade-in)
+        // Advances by phaseStep and returns -1 to 1. Multiply by `fade` for the delayed fade-in
         float process (int shape, double phaseStep)
         {
             phase += phaseStep;
@@ -58,7 +58,7 @@ namespace dsp
             }
             else
                 fade = std::min (1.0f, fade + fadeStep);
-            return valueAt (shape) * fade;
+            return valueAt (shape);
         }
 
         // Puts the phase at a set place (used to lock to the song position). Returns true if

@@ -80,6 +80,8 @@ namespace dsp
         // How far the tape has "caught" (0 to 1): the delay and the worn sound grow from nothing
         // when it's switched on, so there's never a mix of dry and late sound (which would swish)
         Smoother engaging, engaged;
+        SmoothClipper clip[2];
+        LevelMatcher level;
     };
 
     // Echoes locked to the tempo, with optional ping-pong between the left and right
@@ -94,6 +96,7 @@ namespace dsp
         void forget()
         {
             staleAge = 0;
+            split.reset();
             for (int ch = 0; ch < 2; ++ch) // (a bad number may have reached these too)
             {
                 damp[ch].reset();
@@ -120,6 +123,7 @@ namespace dsp
         DelayLine line[2];
         OnePoleLowpass damp[2];
         OnePoleHighpass lowCut[2];
+        MixSplit split;
         Smoother time, wet, inputGain, feedbackAmount, toneKnob, pingPongAmount;
         bool firstBlock = true;
         int samplesSinceOff = 0;  // once the lines have been fed silence for their whole length, they're empty
@@ -190,6 +194,7 @@ namespace dsp
         unsigned modClock = 0;
         bool modFresh = true;
         int taps[14] {};
+        MixSplit split;
         Smoother wet, sizeAmount, preDelaySamples, inputGain, toneKnob;
         bool firstBlock = true, everRun = false;
         bool hasTail = false;
@@ -296,6 +301,7 @@ namespace dsp
         Limiter limiter;
         OnePoleHighpass dcBlock[2]; // the drive and the tape can push the wave off-centre
         Smoother volume;
+        Smoother presetLevel;
         bool firstBlock = true;
     };
 }

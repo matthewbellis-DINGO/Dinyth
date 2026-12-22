@@ -177,6 +177,11 @@ namespace dsp
                 startRunning (hostPlaying, startBeat, stepBeats, lateBeats, p.arpSwing);
         }
 
+        // Hold was switched off (and no pedal keeping the notes): only the keys still down go on
+        if (wasHold && ! p.arpHold && ! pedalDown && ! physical.empty())
+            playing = physical;
+        wasHold = p.arpHold;
+
         // Hold was switched off with no keys down (and no pedal keeping them): stop the held chord
         if (! p.arpHold && ! pedalDown && physical.empty() && ! playing.empty())
         {
@@ -249,6 +254,8 @@ namespace dsp
             const auto beat = startBeat + position * beatsPerSample;
             if (m.isNoteOn())
                 handleNoteOn (m.getNoteNumber(), m.getFloatVelocity(), p.arpHold, hostPlaying, beat, stepBeats, lateBeats, p.arpSwing);
+            if (m.isNoteOn())
+                fixFirstNote (sample, beat, bpm, p);
             else if (m.isNoteOff())
                 handleNoteOff (m.getNoteNumber(), sample, p.arpHold);
             else if (m.isAllNotesOff() || m.isAllSoundOff())
@@ -298,6 +305,7 @@ namespace dsp
     {
         running = true;
         patternIndex = 0;
+        stepsPlayed = 0;
         lastRandom = -1;
         if (hostPlaying)
         {
@@ -373,6 +381,22 @@ namespace dsp
         }
     }
 
+    // Hands never land on a chord all at once. The arp starts on the first key so it feels
+    // instant; if the rest of the chord shows that was the wrong note to start on (Up starts on
+    // the lowest), it swaps to the right one there and then.
+    void Arpeggiator::fixFirstNote (int sample, double beat, double bpm, const EngineParams& p)
+    {
+        if (stepsPlayed != 1 || noteOn < 0 || p.arpMode > 2 || (beat - firstStepBeat) * 60.0 / bpm > 0.04)
+            return;
+        buildPattern (p);
+        if (pattern.empty() || pattern.front().note == noteOn)
+            return;
+        output.addEvent (juce::MidiMessage::noteOff (1, noteOn), sample);
+        noteOn = pattern.front().note;
+        output.addEvent (juce::MidiMessage::noteOn (1, noteOn, juce::jlimit (0.05f, 1.0f, pattern.front().velocity)), sample);
+        currentNote.store (noteOn);
+    }
+
     void Arpeggiator::pedalUp (int sample, bool hold)
     {
         // The pedal came up: the keys it was keeping go (Hold keeps its own chord)
@@ -443,6 +467,12 @@ namespace dsp
             size_t index;
             if (p.arpMode == 3) // Random, without the same note twice in a row
             {
+                // (while the song plays, the same place always picks the same: an export matches
+                // what you heard)
+                if (song.isPlaying)
+                    random.state = 0x9e3779b9u * ((uint32_t) (long long) std::llround (stepBeat * 96.0) + 0x5bd1e995u) | 1u;
+                for (int i = 0; i < 3; ++i)
+                    random.next();
                 auto pick = (int) (random.next() % (uint32_t) pattern.size());
                 if (pattern.size() > 1 && pick == lastRandom)
                     pick = (pick + 1) % (int) pattern.size();
@@ -466,6 +496,8 @@ namespace dsp
         {
             output.addEvent (juce::MidiMessage::noteOn (1, note, juce::jlimit (0.05f, 1.0f, velocity)), sample);
             noteOn = note;
+            if (stepsPlayed++ == 0)
+                firstStepBeat = song.isPlaying ? song.ppqAtBlockStart + sample * blockBeatsPerSample : blockInternalBeat + sample * blockBeatsPerSample;
             lastStepClock = blockInternalBeat + sample * blockBeatsPerSample;
             currentNote.store (note);
         }

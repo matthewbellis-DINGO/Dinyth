@@ -108,6 +108,45 @@ namespace dsp
         }
     };
 
+    // A delay's or reverb's Mix, split between what goes into it and what comes out. Turning the mix
+    // up only lets more in: the echoes already ringing keep their level (or a new preset with
+    // more reverb would make the last one's tail swell). Turning it down quietens everything.
+    struct MixSplit
+    {
+        float out = -1.0f; // below 0: nothing rings, so start from the mix as it is
+        void reset() { out = -1.0f; }
+        // `mix`: the (gliding) mix now; `target`: where it's going. Returns the gain on the way in
+        float process (float mix, float target)
+        {
+            if (out < 0.0f)
+                out = std::max (target, mix);
+            if (mix < out && mix >= target)
+                out = mix;
+            else if (mix > out)
+                out = std::max (out, std::min (mix, 0.05f)); // (never so low that the way in gets silly)
+            return out > 1.0e-6f ? mix / out : 0.0f;
+        }
+    };
+
+    // Keeps an effect that adds gain (drive, tape) as loud as what went into it, whether the sound
+    // is quiet or loud. It averages both over about 0.3 s, so the squash inside a note stays.
+    struct LevelMatcher
+    {
+        float in = 0.0f, out = 0.0f, coef = 0.001f;
+        void prepare (float sampleRate) { coef = 1.0f - std::exp (-1.0f / (0.3f * sampleRate)); }
+        void reset() { in = out = 0.0f; }
+        // The power going in and coming out now; returns the gain that matches them
+        float process (float powerIn, float powerOut)
+        {
+            if (powerIn + powerOut > 1.0e-10f) // (silence between notes teaches it nothing)
+            {
+                in += (powerIn - in) * coef;
+                out += (powerOut - out) * coef;
+            }
+            return std::min (4.0f, std::max (0.05f, std::sqrt ((in + 1.0e-10f) / (out + 1.0e-10f))));
+        }
+    };
+
     inline float dbToGain (float db) { return std::pow (10.0f, db * 0.05f); }
 
     // A tiny, fast random number generator (xorshift32): the same seed always gives the same numbers

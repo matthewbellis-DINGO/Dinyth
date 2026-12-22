@@ -24,6 +24,7 @@ private:
     void showPresetMenu();
     void refreshPresetBar();
     void savePreset();
+    void saveOrSay (const juce::String& name);
 
     PluginProcessor& processor;
     UiContext context;

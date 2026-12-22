@@ -186,7 +186,7 @@ void MainView::savePreset()
         self.saveWindow.reset();
         if (! PresetManager::userFileFor (name).existsAsFile())
         {
-            self.processor.presets.saveUser (name);
+            self.saveOrSay (name);
             return;
         }
 
@@ -200,9 +200,24 @@ void MainView::savePreset()
                                           .withAssociatedComponent (&self),
                                       [safe, name] (int answer) {
                                           if (answer == 1 && safe != nullptr)
-                                              safe->processor.presets.saveUser (name);
+                                              safe->saveOrSay (name);
                                       });
     }));
+}
+
+void MainView::saveOrSay (const juce::String& name)
+{
+    if (processor.presets.saveUser (name))
+        return;
+    juce::AlertWindow::showAsync (juce::MessageBoxOptions()
+                                      .withIconType (juce::MessageBoxIconType::WarningIcon)
+                                      .withTitle ("Your sound wasn't saved")
+                                      .withMessage (name.isEmpty() ? juce::String ("It needs a name.")
+                                                                   : "Dinyth couldn't write to " + PresetManager::userFolder().getFullPathName()
+                                                                         + ". Is the disk full, or the folder read-only?")
+                                      .withButton ("OK", 0)
+                                      .withAssociatedComponent (this),
+                                  nullptr);
 }
 
 void MainView::paint (juce::Graphics& g)

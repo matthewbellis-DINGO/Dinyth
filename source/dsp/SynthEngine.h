@@ -210,6 +210,7 @@ namespace dsp
         bool letGoOfKey (int note);
         void changeVoiceMode (const EngineParams& params);
         Voice* voiceToSteal();
+        std::pair<float, float> vibratoDepths (const EngineParams& params, float motion) const;
         float lastPitch = -1.0f;
         // Poly glide: notes struck together (each within 30 ms of the last) are one chord. A note
         // glides from the nearest note of the chord (or single note) before, never from a note
@@ -249,7 +250,7 @@ namespace dsp
         // Smoothed copies of the knobs that would click if they jumped. They follow the knob at
         // the same speed whatever the chunk length (so the buffer size never changes anything).
         Smoother sCutoff, sReso, sSaw, sPulse, sSub, sNoise, sWidth, sPwm, sDrive, sEnvAmt, sLfoFilter;
-        Smoother sLfoAmp, sPitchEnv, sVibrato, sAmpVel, sKeyTrack, sFilterVel, sVintage;
+        Smoother sLfoAmp, sPitchEnv, sVibrato, sWheelVibrato, sAmpVel, sKeyTrack, sFilterVel, sVintage;
         float smoothPerSample = 0.0f, smoothChunk = 0.0f, bendPerSample = 0.0f;
         bool firstChunk = true, firstSlice = true;
 
@@ -264,7 +265,7 @@ namespace dsp
         juce::AudioBuffer<float> mix;
         float* osLeft = nullptr;
         float* osRight = nullptr;
-        ChunkArray lfoBuffer;
+        ChunkArray lfoBuffer, lfoWhole; // with the delayed fade-in, and without it (for the mod wheel)
         VoiceChunk chunk;
         std::array<float, 13> chunkSettings {}; // the knobs the slower sums in `chunk` were done for
         bool chunkSettingsKnown = false;
@@ -275,6 +276,7 @@ namespace dsp
         OnePoleHighpass hpf[2];
         OnePoleLowpass driveTone[2];
         SmoothClipper driveClip[2];
+        LevelMatcher driveLevel;
         bool quiet = false; // no voices, and nothing left in the high-pass, drive or downsampling filters
         Smoother driveAmount, driveMix, hpfKnob, driveToneKnob;
         float tunedHpf = -1.0f, tunedDriveTone = -1.0f;

@@ -485,6 +485,7 @@ namespace dsp
         smoothChunk = std::pow (smoothPerSample, (float) chunkSize);
         bendPerSample = std::exp (-1.0f / (0.005f * osRate));
         lfoSmooth.setCutoff (300.0f, osRate);
+        driveLevel.prepare (osRate);
 
         // What only depends on the sample rate
         chunk.sampleRate = osRate;
@@ -526,6 +527,7 @@ namespace dsp
             t.reset();
         for (auto& c : driveClip)
             c.reset();
+        driveLevel.reset();
         quiet = false;
         firstChunk = true;
         firstSlice = true;
@@ -663,7 +665,7 @@ namespace dsp
 
         if (driveWanted || driveMix.value > 0.0001f)
         {
-            float shapedFor = -1.0f, gain = 1.0f, bias = 0.0f, makeup = 1.0f, offset = 0.0f;
+            float shapedFor = -1.0f, gain = 1.0f, bias = 0.0f, offset = 0.0f;
             for (int i = 0; i < osLength; ++i)
             {
                 hpfKnob.process (params.hpf);
@@ -676,17 +678,18 @@ namespace dsp
                     shapedFor = amount;
                     gain = 1.0f + 12.0f * std::pow (amount, 1.3f);
                     bias = 0.15f * amount;
-                    makeup = 1.0f / (0.6f + 0.4f * std::sqrt (gain));
                     offset = softClip (bias);
                 }
 
+                float x[2], driven[2];
                 for (int ch = 0; ch < 2; ++ch)
                 {
-                    auto* data = ch == 0 ? osLeft : osRight;
-                    const auto x = hpf[ch].process (data[i]);
-                    const auto driven = driveTone[ch].process ((driveClip[ch].process (x * gain + bias) - offset) * makeup);
-                    data[i] = x + (driven - x) * mixAmount;
+                    x[ch] = hpf[ch].process ((ch == 0 ? osLeft : osRight)[i]);
+                    driven[ch] = driveTone[ch].process (driveClip[ch].process (x[ch] * gain + bias) - offset);
                 }
+                const auto makeup = driveLevel.process (x[0] * x[0] + x[1] * x[1], driven[0] * driven[0] + driven[1] * driven[1]);
+                osLeft[i] = x[0] + (driven[0] * makeup - x[0]) * mixAmount;
+                osRight[i] = x[1] + (driven[1] * makeup - x[1]) * mixAmount;
             }
         }
         else
@@ -778,7 +781,9 @@ namespace dsp
             sLfoFilter.reset (targetLfoFilter);
             sLfoAmp.reset (p.lfoAmp);
             sPitchEnv.reset (p.pEnvAmount);
-            sVibrato.reset (Params::vibratoSemitones (juce::jlimit (0.0f, 1.0f, p.lfoPitch + 0.12f * motion + 0.5f * modWheel * p.modWheelVib)));
+            const auto [knobVibrato, wheelVibrato] = vibratoDepths (p, motion);
+            sVibrato.reset (knobVibrato);
+            sWheelVibrato.reset (wheelVibrato);
             sAmpVel.reset (p.ampVel);
             sKeyTrack.reset (p.keyTrack);
             sFilterVel.reset (p.filterVel);
@@ -908,8 +913,10 @@ namespace dsp
         bend.coef = std::pow (bendPerSample, (float) length);
         bend.process (bendTarget * p.bendRange);
         const auto bendStep = (bend.value - bendStart) / (float) length;
-        const auto vibratoAmount = juce::jlimit (0.0f, 1.0f, p.lfoPitch + 0.12f * motion + 0.5f * modWheel * p.modWheelVib);
-        const auto vibratoDepth = smoothed (sVibrato, Params::vibratoSemitones (vibratoAmount), length);
+        // The knob's vibrato fades in with LFO Delay; what the mod wheel adds is there at once
+        const auto [knobVibrato, wheelVibrato] = vibratoDepths (p, motion);
+        const auto vibratoDepth = smoothed (sVibrato, knobVibrato, length);
+        const auto wheelDepth = smoothed (sWheelVibrato, wheelVibrato, length);
         const auto blendStep = lfoBlendStep;
 
         for (int i = 0; i < length; ++i)
@@ -921,7 +928,8 @@ namespace dsp
                 lfoBlend = std::min (1.0f, lfoBlend + blendStep);
             }
             lfoLast = value;
-            lfoBuffer[i] = value;
+            lfoWhole[i] = value;
+            lfoBuffer[i] = value * lfo.fade;
         }
 
         // What the LFO moves, together with the knobs it moves around
@@ -930,7 +938,7 @@ namespace dsp
         for (int i = 0; i < length; i += 4)
         {
             const auto lfoNow = F4::load (lfoBuffer + i);
-            (offset + bent.four (i) + vibratoDepth.four (i) * lfoNow).store (chunk.pitch + i);
+            (offset + bent.four (i) + vibratoDepth.four (i) * lfoNow + wheelDepth.four (i) * F4::load (lfoWhole + i)).store (chunk.pitch + i);
             (cutoffOct.four (i) + lfoFilterOct.four (i) * lfoNow).store (chunk.cutoffOct + i);
             (one - lfoAmp.four (i) * half * (one - lfoNow)).store (chunk.tremolo + i);
             const auto widthNow = min (max (width.four (i) + pwm.four (i) * F4 (0.9f) * (half + half * lfoNow), F4 (0.0f)), F4 (0.95f));
@@ -1068,6 +1076,14 @@ namespace dsp
         return best;
     }
 
+    std::pair<float, float> SynthEngine::vibratoDepths (const EngineParams& p, float motion) const
+    {
+        const auto knob = p.lfoPitch + 0.12f * motion;
+        const auto fromKnob = Params::vibratoSemitones (juce::jlimit (0.0f, 1.0f, knob));
+        const auto both = Params::vibratoSemitones (juce::jlimit (0.0f, 1.0f, knob + 0.5f * modWheel * p.modWheelVib));
+        return { fromKnob, both - fromKnob };
+    }
+
     void SynthEngine::resetControllers()
     {
         bendTarget = 0.0f;
@@ -1169,7 +1185,9 @@ namespace dsp
                 if (voices[i].isActive())
                     voices[i].release();
 
-            if (legato && wasHeld && voice.isActive() && ! voice.isReleasing())
+            if (voice.isStealing()) // (Poly was stealing it a moment ago: this note comes after the fade)
+                voice.steal (note, velocity, -1.0f, stack, stealFadeSamples);
+            else if (legato && wasHeld && voice.isActive() && ! voice.isReleasing())
                 voice.slideTo (note, velocity);
             else
             {

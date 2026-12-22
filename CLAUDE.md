@@ -42,8 +42,8 @@ will come back with changes. He'd rather have fewer features done well; ideas go
 Signal flow: MIDI -> `dsp/Arpeggiator` (rewrites MIDI when on) -> `dsp/SynthEngine`
 (8 voices oversampled to about 176-192 kHz: 4x at 44.1/48k, 2x at 88.2/96k, none above 120k
 (`osOrder`, set in prepare); global HPF and Drive at the same rate, then JUCE's IIR half-band
-downsamplers, then x0.33 headroom) -> `dsp/FxChain` (Phaser, Juno Chorus, Tape, Delay, Plate
-Reverb, Pump, 5 Hz DC blocker, Volume + the preset's level, look-ahead Limiter: 1.5 ms,
+downsamplers, then x0.33 headroom) -> `dsp/FxChain` (Phaser, Juno Chorus, Tape, the preset's level, Delay, Plate
+Reverb, Pump, 5 Hz DC blocker, Volume, look-ahead Limiter: 1.5 ms,
 ceiling 0.966). The oversampler and limiter delays are reported to the host as latency
 (`setLatencySamples` in prepareToPlay; a test checks it matches what you hear).
 
@@ -138,7 +138,7 @@ ceiling 0.966). The oversampler and limiter delays are reported to the host as l
   ~50 note events and knob/switch moves, the fine click finder (`stepDb`: any step more than
   60 dB under the sound fails; a test proves it catches a -50 dB step), voice steals, stuck
   notes, same sound at every sample rate and buffer size, aliasing (a grid of drive, resonance and pitch: about -75 dB plain, -60 at full drive and 70% resonance), CPU (best of 3,
-  < 10% of a core here for the heaviest patch; a plain extra note is about 0.25%) and fading tails. `DINYTH_VERBOSE=1` prints per-preset numbers.
+  < 10% of a core here for the heaviest patch; a plain extra note is about 0.25 to 0.35%) and fading tails. `DINYTH_VERBOSE=1` prints per-preset numbers.
 - `SequenceTests.cpp` ([sequence]): bugs that need a sequence (held until silent then played again,
   pedal plus stealing, bypass mid-note, undo, typed values), and [model]: random playing against
   a small model of the keys and pedal: a held key always sounds, a key let go of never does. It
@@ -205,6 +205,12 @@ ceiling 0.966). The oversampler and limiter delays are reported to the host as l
   for the first step after a clock switch).
 - Presets and Random set each parameter once, straight to its final value (`applyAll`): never
   reset to defaults first (the audio thread would hear Init for a block).
+- A preset change never makes ringing echoes jump: the preset's level goes on before the delay and
+  reverb, and turning their Mix up only lets more in (`MixSplit`). A test tries every preset.
+- Drive and the tape's grit match the loudness going in (`LevelMatcher`, over 0.3 s), so they
+  colour a quiet sound without making it 9 dB louder.
+- The arp starts on the first key at once; if the rest of a strummed chord lands within 40 ms and
+  shows that was the wrong note to start on, it swaps (`fixFirstNote`).
 - The audio thread never allocates (HostTests checks it). The LFO, pump and delay crossfade
   instead of jumping; All Sound Off is a 5 ms fade, not a cut.
 - Long times need double precision at 192 kHz: the LFO phase and the envelopes are doubles.
@@ -213,7 +219,11 @@ ceiling 0.966). The oversampler and limiter delays are reported to the host as l
   the position after a start or a jump.
 - Switching the tape on goes over to it while it's in step with the dry sound, then lets its
   delay grow (`engaged`): fading from dry straight to late sound swishes (it dipped 23 dB).
-- Known gaps: the tape's wobble is a moving delay that isn't reported as latency, by choice
+- Known gaps: automation is read once per host block (JUCE gives one value per block), so a fast
+  sweep is a little different at big buffer sizes. All Sound Off stops the voices but lets the
+  delay and reverb ring: some DAWs send it on every stop. A key pressed twice counts twice (two
+  sources can hold it), so a source that repeats a note-on without a note-off leaves it held.
+  The tape's wobble is a moving delay that isn't reported as latency, by choice
   (reporting it would delay everyone): on average about 1 ms at the default Wow, about 5 ms at
   full Wow (peaks near 9 ms), more with the Character macro. Coming back from a bypass empties
   the reverb tank in one go (about 50k samples at 48 kHz, well under a millisecond). While asleep the engine's free LFO and the Vintage wander stand still (nothing is

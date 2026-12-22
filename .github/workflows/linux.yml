@@ -8,7 +8,7 @@ name: Linux
 #   the day it crashes in someone's DAW. (The allocation counter is off there: the sanitizers
 #   bring their own malloc. CPU timing tests are skipped: sanitizers make everything slower.)
 # - ThreadSanitizer: a real audio thread plays while the message thread loads presets, saves
-#   and draws. Any memory both touch without a lock or an atomic is reported.
+#   and reads what the window shows (the window itself needs a screen). Any memory both touch without a lock or an atomic is reported.
 
 on:
   workflow_dispatch:

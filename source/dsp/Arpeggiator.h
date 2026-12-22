@@ -36,6 +36,7 @@ namespace dsp
 
         void handleNoteOn (int note, float velocity, bool hold, bool playing, double beat, double stepBeats, double lateBeats, float swing);
         void startRunning (bool hostPlaying, double beat, double stepBeats, double lateBeats, float swing);
+        void fixFirstNote (int sample, double beat, double bpm, const EngineParams& params);
         void addPhysical (int note, float velocity);
         bool releasePhysical (int note); // true when no source holds it any more
         void handleNoteOff (int note, int sample, bool hold);
@@ -58,7 +59,9 @@ namespace dsp
         bool pedalDown = false;
         void pedalUp (int sample, bool hold);
 
-        bool wasOn = false;
+        bool wasOn = false, wasHold = false;
+        int stepsPlayed = 0;        // since the pattern started
+        double firstStepBeat = 0.0;
         bool wasHostPlaying = false;
         bool running = false;
         int noteOn = -1;

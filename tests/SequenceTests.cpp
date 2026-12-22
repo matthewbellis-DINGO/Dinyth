@@ -1,5 +1,6 @@
 #include "helpers/render_helpers.h"
 #include "ui/Controls.h"
+#include "dsp/Arpeggiator.h"
 #include <catch2/catch_test_macros.hpp>
 #include <cstdio>
 #include <map>
@@ -587,4 +588,250 @@ TEST_CASE ("A long echo at an in-between delay time is as clean as a short one",
     };
     CHECK (noise (48000.3f) < -100.0);
     CHECK (noise (300.3f) < -100.0);
+}
+
+TEST_CASE ("Changing preset never makes what is still ringing jump up", "[sequence][presets]")
+{
+    // Let a chord go, change preset while the echoes and reverb ring: compared with staying on the
+    // same preset, the tail may not get louder (whatever the presets' own levels are)
+    const auto count = (int) factoryPresets().size();
+    double worst = -100.0;
+    juce::String where;
+    for (int from = 0; from < count; ++from)
+    {
+        auto tail = [&] (int to) {
+            Rig rig;
+            rig.plugin.presets.loadFactory (from);
+            for (auto n : { 48, 55, 60, 64 })
+                rig.on (n);
+            rig.run (1.0);
+            for (auto n : { 48, 55, 60, 64 })
+                rig.off (n);
+            rig.run (0.3);
+            // (the synth's own release belongs to the new sound from here: stop it, keep the echoes)
+            rig.plugin.stopVoicesForTests();
+            rig.run (0.02);
+            if (to >= 0)
+                rig.plugin.presets.loadFactory (to);
+            const auto at = rig.out.size();
+            rig.run (0.5);
+            double sum = 0.0;
+            for (auto i = at; i < rig.out.size(); ++i)
+                sum += (double) rig.out[i] * rig.out[i];
+            return 10.0 * std::log10 (sum / (double) (rig.out.size() - at) + 1.0e-10);
+        };
+        const auto stay = tail (-1);
+        if (stay < -60.0)
+            continue; // nothing rings
+        for (auto step : { 1, 7, 18, 29 })
+        {
+            const auto to = (from + step) % count;
+            const auto change = std::max (tail (to), -60.0) - stay;
+            if (change > worst)
+            {
+                worst = change;
+                where = factoryPresets()[(size_t) from].name + " -> " + factoryPresets()[(size_t) to].name;
+            }
+        }
+    }
+    std::printf ("[sequence] preset changes: a ringing tail gets louder by at most %.1f dB (%s)\n", worst, where.toRawUTF8());
+    CHECK (worst < 3.5); // (a new preset's longer reverb rings on a little more)
+}
+
+TEST_CASE ("Drive and Character keep every preset about as loud", "[sequence][levels]")
+{
+    double worst = 0.0;
+    juce::String where;
+    for (int i = 0; i < (int) factoryPresets().size(); ++i)
+    {
+        auto loudness = [&] (const char* id, float v) {
+            PluginProcessor plugin;
+            plugin.presets.loadFactory (i);
+            if (id != nullptr)
+                render::setParam (plugin, id, v);
+            auto r = render::play (plugin, render::phrase(), 6.0);
+            return LevelMeter::loudestDb (r.audio, render::sampleRate);
+        };
+        const auto before = loudness (nullptr, 0.0f);
+        const std::pair<const char*, float> changes[] = { { Params::ID::driveOn, 1.0f }, { Params::ID::macroCharacter, 0.5f }, { Params::ID::macroCharacter, 1.0f } };
+        for (auto [id, v] : changes)
+        {
+            const auto change = loudness (id, v) - before;
+            INFO (factoryPresets()[(size_t) i].name << ", " << id << " " << v << ": " << change << " dB");
+            CHECK (std::abs (change) < 3.5);
+            if (std::abs (change) > std::abs (worst))
+            {
+                worst = change;
+                where = factoryPresets()[(size_t) i].name + ", " + id + " " + juce::String (v);
+            }
+        }
+    }
+    std::printf ("[sequence] drive and character: loudness moves by at most %.1f dB (%s)\n", worst, where.toRawUTF8());
+}
+
+TEST_CASE ("Poly to Mono in the middle of a voice steal keeps the held key", "[sequence][voices]")
+{
+    for (auto mode : { 1.0f, 2.0f })
+        for (int gap = 0; gap < 8; ++gap)
+        {
+            PluginProcessor plugin;
+            plugin.setPlayConfigDetails (0, 2, 48000.0, 32);
+            plugin.prepareToPlay (48000.0, 32);
+            juce::AudioBuffer<float> buffer (2, 32);
+            juce::MidiBuffer midi;
+            render::setParam (plugin, Params::ID::aSustain, 1.0f);
+            render::setParam (plugin, Params::ID::aRelease, 0.02f);
+            auto run = [&] (int blocks) {
+                for (int b = 0; b < blocks; ++b)
+                {
+                    buffer.clear();
+                    plugin.processBlock (buffer, midi);
+                    midi.clear();
+                }
+            };
+            for (int n = 0; n < 8; ++n)
+                midi.addEvent (juce::MidiMessage::noteOn (1, 48 + n * 2, 0.8f), 0);
+            run (100);
+            for (int n = 0; n < 3; ++n) // (three, so the spare voices are busy fading too)
+                midi.addEvent (juce::MidiMessage::noteOn (1, 71 + n, 0.8f), 0);
+            run (1 + gap);
+            render::setParam (plugin, Params::ID::voiceMode, mode);
+            run (600);
+            INFO ("mode " << mode << ", " << gap << " blocks after the steal");
+            CHECK (plugin.getActiveVoices() == 1);
+            CHECK (buffer.getMagnitude (0, 32) > 0.001f);
+        }
+}
+
+TEST_CASE ("A strummed chord still arpeggiates in the right order", "[sequence]")
+{
+    // G, then E, then C, 6 to 12 ms apart: Up must be C E G from the first step
+    for (auto playing : { false, true })
+        for (auto mode : { 0, 1, 2 })
+        {
+            dsp::Arpeggiator arp;
+            arp.prepare (48000.0);
+            EngineParams p;
+            p.arpOn = true;
+            p.arpMode = mode;
+            p.arpRate = 3;
+            std::vector<int> notes;
+            std::vector<int> down;
+            for (int block = 0; block < 700; ++block)
+            {
+                juce::MidiBuffer midi;
+                const auto order = mode == 1 ? std::array<int, 3> { 48, 52, 55 } : std::array<int, 3> { 55, 52, 48 };
+                for (int k = 0; k < 3; ++k)
+                    if (block == k * 5) // 6.7 ms apart
+                        midi.addEvent (juce::MidiMessage::noteOn (1, order[(size_t) k], 0.8f), 10);
+                TempoInfo t;
+                t.isPlaying = playing;
+                t.ppqAtBlockStart = block * 64 * 2.0 / 48000.0;
+                for (const auto m : arp.process (midi, 64, p, t))
+                {
+                    const auto message = m.getMessage();
+                    if (message.isNoteOn())
+                    {
+                        notes.push_back (message.getNoteNumber());
+                        down.push_back (block);
+                    }
+                }
+            }
+            // Swapped starts (under 40 ms apart) count as one step: the last one is what you hear
+            std::vector<int> heard;
+            for (size_t i = 0; i < notes.size(); ++i)
+                if (i + 1 >= notes.size() || (down[i + 1] - down[i]) * 64.0 / 48000.0 > 0.04)
+                    heard.push_back (notes[i]);
+            const auto expected = mode == 0 ? std::vector<int> { 48, 52, 55, 48, 52 } : mode == 1 ? std::vector<int> { 55, 52, 48, 55, 52 } : std::vector<int> { 48, 52, 55, 52, 48 };
+            REQUIRE (heard.size() >= 5);
+            heard.resize (5);
+            CHECK (heard == expected);
+        }
+}
+
+TEST_CASE ("Switching Hold off keeps only the keys still down", "[sequence]")
+{
+    Rig rig;
+    rig.set (Params::ID::arpOn, 1.0f);
+    rig.set (Params::ID::arpHold, 1.0f);
+    for (auto n : { 48, 52, 55 })
+        rig.on (n);
+    rig.run (0.5);
+    rig.off (52);
+    rig.off (55);
+    rig.run (0.2);
+    rig.set (Params::ID::arpHold, 0.0f);
+    rig.run (0.3);
+    std::set<int> seen;
+    for (int i = 0; i < 300; ++i)
+    {
+        rig.run (0.005);
+        seen.insert (rig.plugin.getArpNote());
+    }
+    seen.erase (-1);
+    CHECK (seen == std::set<int> { 48 });
+}
+
+TEST_CASE ("The mod wheel's vibrato doesn't wait for LFO Delay", "[sequence]")
+{
+    auto spread = [] (int wheel) { // how much the pitch moves in the first second, in Hz
+        Rig rig;
+        rig.set (Params::ID::sawLevel, 0.0f);
+        rig.set (Params::ID::pulseLevel, 1.0f);
+        rig.set (Params::ID::cutoff, 600.0f);
+        rig.set (Params::ID::vintage, 0.0f);
+        rig.set (Params::ID::aSustain, 1.0f);
+        rig.set (Params::ID::lfoDelay, 3.0f);
+        rig.set (Params::ID::lfoRate, 5.0f);
+        rig.midi.addEvent (juce::MidiMessage::controllerEvent (1, 1, wheel), 0);
+        rig.on (69);
+        rig.run (1.0);
+        double lowest = 1.0e9, highest = 0.0, last = -1.0;
+        for (size_t i = 9600; i < rig.out.size(); ++i)
+            if (rig.out[i - 1] < 0.0f && rig.out[i] >= 0.0f)
+            {
+                const auto t = (double) i - rig.out[i] / (rig.out[i] - rig.out[i - 1]);
+                if (last > 0.0)
+                {
+                    lowest = std::min (lowest, 48000.0 / (t - last));
+                    highest = std::max (highest, 48000.0 / (t - last));
+                }
+                last = t;
+            }
+        return highest - lowest;
+    };
+    CHECK (spread (0) < 3.0);
+    CHECK (spread (127) > 20.0);
+}
+
+TEST_CASE ("The Random arp plays the same notes every time the song does", "[sequence]")
+{
+    auto notes = [] (dsp::Arpeggiator& arp) {
+        EngineParams p;
+        p.arpOn = true;
+        p.arpMode = 3;
+        p.arpRate = 3;
+        std::vector<int> list;
+        for (int block = 0; block < 400; ++block)
+        {
+            juce::MidiBuffer midi;
+            for (auto n : { 48, 52, 55, 60 })
+                if (block == 0)
+                    midi.addEvent (juce::MidiMessage::noteOn (1, n, 0.8f), 0);
+                else if (block == 399)
+                    midi.addEvent (juce::MidiMessage::noteOff (1, n), 0);
+            TempoInfo t;
+            t.isPlaying = true;
+            t.ppqAtBlockStart = 8.0 + block * 512 * 2.0 / 48000.0;
+            for (const auto m : arp.process (midi, 512, p, t))
+                if (m.getMessage().isNoteOn())
+                    list.push_back (m.getMessage().getNoteNumber());
+        }
+        return list;
+    };
+    dsp::Arpeggiator arp;
+    arp.prepare (48000.0);
+    const auto first = notes (arp), second = notes (arp);
+    CHECK (first == second);
+    CHECK (std::set<int> (first.begin(), first.end()).size() == 4);
 }

@@ -83,6 +83,8 @@ public:
     const EngineParams& getLastParamsForTests() const { return params; }
     // Tests compare the sound with and without the idle sleep: it must never change what you hear
     void setSleepAllowedForTests (bool allowed) { sleepAllowed = allowed; }
+    // Cuts the voices but not the effects (tests: what do the echoes do on their own?)
+    void stopVoicesForTests() { engine.reset(); }
     bool isSleepingForTests() const { return sleeping; }
 
 private:

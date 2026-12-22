@@ -236,6 +236,7 @@ namespace dsp
         depthFlutter.setTime (0.1f, sampleRate);
         ageAmount.setTime (0.05f, sampleRate);
         engaging.setTime (0.06f, sampleRate);
+        level.prepare (sampleRate);
         engaged.setTime (0.06f, sampleRate);
         reset();
     }
@@ -246,6 +247,9 @@ namespace dsp
             l.clear();
         for (auto& t : tone)
             t.reset();
+        for (auto& c : clip)
+            c.reset();
+        level.reset();
         wowNoise.reset();
         drift = 0.0f;
         wet.reset (0.0f);
@@ -332,16 +336,16 @@ namespace dsp
                     t.setCutoff (toneHz, sampleRate);
             }
             const auto grit = 1.0f + a * 1.5f;
-            const auto gritMakeup = 1.0f / (1.0f + a * 0.45f);
-
+            float x[2] { left[i], right[i] }, clean[2], y[2];
             for (int ch = 0; ch < 2; ++ch)
             {
-                auto* data = ch == 0 ? left : right;
-                const auto x = data[i];
-                line[ch].push (x);
-                const auto y = softClip (tone[ch].process (line[ch].read (delay)) * grit) * gritMakeup;
-                data[i] = x + (y - x) * w;
+                line[ch].push (x[ch]);
+                clean[ch] = tone[ch].process (line[ch].read (delay));
+                y[ch] = clip[ch].process (clean[ch] * grit);
             }
+            const auto makeup = level.process (clean[0] * clean[0] + clean[1] * clean[1], y[0] * y[0] + y[1] * y[1]);
+            left[i] = x[0] + (y[0] * makeup - x[0]) * w;
+            right[i] = x[1] + (y[1] * makeup - x[1]) * w;
         }
     }
 
@@ -364,6 +368,7 @@ namespace dsp
 
     void StereoDelay::reset()
     {
+        split.reset();
         for (auto& l : line)
             l.clear();
         for (auto& d : damp)
@@ -411,6 +416,7 @@ namespace dsp
 
         if (! on && wet.value < 0.0001f && inputGain.value < 0.0001f)
         {
+            split.reset();
             // Switched off. Feed the lines silence until they're empty (a little each block,
             // never a big clear all at once), so switching back on starts clean.
             if (samplesSinceOff < line[0].size())
@@ -443,7 +449,8 @@ namespace dsp
         for (int i = 0; i < numSamples; ++i)
         {
             const auto w = wet.process (on ? mix : 0.0f);
-            const auto in = inputGain.process (on ? 1.0f : 0.0f); // the input fades in and out too
+            const auto extra = split.process (w, on ? mix : 0.0f);
+            const auto in = extra * inputGain.process (on ? 1.0f : 0.0f); // the input fades in and out too
             const auto fb = feedbackAmount.process (feedback);
             const auto pp = pingPongAmount.process (pingPong ? 1.0f : 0.0f);
             const auto tone = toneKnob.process (toneAmount);
@@ -474,20 +481,22 @@ namespace dsp
             const auto inLeft = left[i] * in;
             const auto inRight = right[i] * in;
 
+            // (the feedback's soft clipper sees the echoes as loud as they'd be without the extra)
+            const auto room = std::max (1.0f, extra), perRoom = 1.0f / room;
             // Straight (each side echoes itself) and ping-pong (bouncing across), blended so
             // flipping the switch glides from one to the other
-            const auto straightLeft = inLeft + softClip (fb * echoLeft);
-            const auto straightRight = inRight + softClip (fb * echoRight);
-            const auto bounceLeft = 0.5f * (inLeft + inRight) + softClip (fb * echoRight);
-            const auto bounceRight = softClip (fb * echoLeft);
+            const auto straightLeft = inLeft + room * softClip (perRoom * fb * echoLeft);
+            const auto straightRight = inRight + room * softClip (perRoom * fb * echoRight);
+            const auto bounceLeft = 0.5f * (inLeft + inRight) + room * softClip (perRoom * fb * echoRight);
+            const auto bounceRight = room * softClip (perRoom * fb * echoLeft);
             const auto writeLeft = straightLeft + (bounceLeft - straightLeft) * pp;
             const auto writeRight = straightRight + (bounceRight - straightRight) * pp;
             line[0].push (writeLeft);
             line[1].push (writeRight);
             quietWrites = std::abs (writeLeft) + std::abs (writeRight) < 1.0e-6f ? std::min (quietWrites + 1, 1 << 30) : 0;
 
-            left[i] += echoLeft * w;
-            right[i] += echoRight * w;
+            left[i] += echoLeft * split.out;
+            right[i] += echoRight * split.out;
         }
     }
 
@@ -530,6 +539,7 @@ namespace dsp
 
     void PlateReverb::reset()
     {
+        split.reset();
         preDelay.clear();
         bandwidth.reset();
         for (auto& a : input)
@@ -556,6 +566,7 @@ namespace dsp
     {
         for (int i = 0; i < lineCount; ++i)
             clearOneLine (i);
+        split.reset();
         clearing = -1;
         dampLeft = dampRight = feedLeft = feedRight = 0.0f;
         bandwidth.reset();
@@ -603,6 +614,7 @@ namespace dsp
         }
         if (! on && wet.value < 0.0001f && inputGain.value < 0.0001f)
         {
+            split.reset();
             // Switched off: empty the lines one per block (never one big clear on the audio
             // thread), so switching back on starts clean
             if (hasTail)
@@ -644,7 +656,7 @@ namespace dsp
         {
             const auto w = wet.process (on ? mix : 0.0f);
             // The input fades in and out, so the tank never gets a sudden step
-            const auto x = inputGain.process (on ? 1.0f : 0.0f) * 0.5f * (left[i] + right[i]);
+            const auto x = split.process (w, on ? mix : 0.0f) * inputGain.process (on ? 1.0f : 0.0f) * 0.5f * (left[i] + right[i]);
 
             // Tone glides too, retuned every 16 samples. The damping is tuned at 48 kHz and
             // converted, so the tail is equally bright at any sample rate.
@@ -724,8 +736,8 @@ namespace dsp
                                         - delayRight1.line.readInt (taps[11]) - allpassRight.line.readInt (taps[12])
                                         - delayRight2.line.readInt (taps[13]));
 
-            left[i] = left[i] * (1.0f - 0.3f * w) + yLeft * w;
-            right[i] = right[i] * (1.0f - 0.3f * w) + yRight * w;
+            left[i] = left[i] * (1.0f - 0.3f * w) + yLeft * split.out;
+            right[i] = right[i] * (1.0f - 0.3f * w) + yRight * split.out;
         }
     }
 
@@ -906,6 +918,7 @@ namespace dsp
         for (auto& d : dcBlock)
             d.setCutoff (5.0f, sampleRate);
         volume.setTime (0.02f, sampleRate);
+        presetLevel.setTime (0.02f, sampleRate);
         reset();
     }
 
@@ -921,6 +934,7 @@ namespace dsp
         for (auto& d : dcBlock)
             d.reset();
         volume.reset (1.0f);
+        presetLevel.reset (1.0f);
         firstBlock = true;
     }
 
@@ -939,6 +953,18 @@ namespace dsp
         const auto age = juce::jlimit (0.0f, 1.0f, (p.tapeOn ? p.tapeAge : 0.0f) + 0.4f * character);
         tape.process (left, right, numSamples, wow, flutter, age, tapeActive);
 
+        // The preset's own level goes on before the delay and reverb: what still rings from the
+        // last preset keeps the level it had
+        const auto presetTarget = dbToGain (isFiniteBits (p.presetLevelDb) ? juce::jlimit (-60.0f, 36.0f, p.presetLevelDb) : 0.0f);
+        if (firstBlock)
+            presetLevel.reset (presetTarget);
+        for (int i = 0; i < numSamples; ++i)
+        {
+            const auto g = presetLevel.process (presetTarget);
+            left[i] *= g;
+            right[i] *= g;
+        }
+
         const auto delayActive = p.delayOn || space > 0.001f;
         const auto delayMix = juce::jlimit (0.0f, 1.0f, (p.delayOn ? p.delayMix : 0.0f) + 0.3f * space);
         const auto delaySeconds = (float) (Params::delayTimeBeats (p.delayTime) * 60.0 / bpm);
@@ -951,7 +977,7 @@ namespace dsp
         pump.process (left, right, numSamples, p.pumpAmount, Params::pumpRateBeats (p.pumpRate), tempo, p.pumpOn);
 
         // (a level that isn't a number would make the volume NaN for ever: treat it as 0 dB)
-        const auto levelDb = p.masterVolumeDb + p.presetLevelDb;
+        const auto levelDb = p.masterVolumeDb;
         const auto target = dbToGain (isFiniteBits (levelDb) ? juce::jlimit (-120.0f, 36.0f, levelDb) : 0.0f);
         if (firstBlock)
         {
@@ -975,6 +1001,7 @@ namespace dsp
             std::fill (right, right + numSamples, 0.0f);
             forgetTails();
             volume.reset (target);
+            presetLevel.reset (presetTarget);
         }
 
         limiter.process (left, right, numSamples);
