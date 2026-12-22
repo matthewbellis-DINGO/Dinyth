@@ -11,7 +11,7 @@ namespace dsp
             constexpr auto states = Filter::states;
             constexpr auto outputs = Filter::outputs;
             F4 state[states][Groups];
-            for (int q = 0; q < Groups; ++q)
+            for (size_t q = 0; q < (size_t) Groups; ++q)
                 for (int s = 0; s < states; ++s)
                     state[s][q] = { lanes[q * 4].state[s], lanes[q * 4 + 1].state[s], lanes[q * 4 + 2].state[s], lanes[q * 4 + 3].state[s] };
 
@@ -42,7 +42,7 @@ namespace dsp
                             st[s] = &state[s][q];
                         for (int x = 0; x < outputs; ++x)
                             o[x] = &out[x][q][t];
-                        Filter::step (Filter::shape (in[q][t] * driveNow), g[q][t], solve[q][t], kNow, st, o);
+                        Filter::step (in[q][t] * driveNow, g[q][t], solve[q][t], kNow, st, o);
                     }
                 }
                 for (int t = steps; t < 4; ++t)
@@ -77,7 +77,7 @@ namespace dsp
             // Lanes nobody needs run on silence into the bin
             alignas (16) static constexpr float nothing[maxChunk + 4] {};
             float bin[3][maxChunk + 4];
-            float binState[4] {};
+            float binState[6] {};
             for (int first = 0; first < count; first += 8)
             {
                 FilterLane group[8];
@@ -93,9 +93,8 @@ namespace dsp
 
         struct LadderStep
         {
-            static constexpr int states = 4, outputs = 1;
-            static F4 shape (F4 x) { return x; } // (its soft clipper is in the feedback)
-            static void step (F4 x, F4 G, F4 solve, F4 k, F4* const (&s)[4], F4* const (&out)[1])
+            static constexpr int states = 6, outputs = 1;
+            static void step (F4 x, F4 G, F4 solve, F4 k, F4* const (&s)[6], F4* const (&out)[1])
             {
                 // Where the four stages would end up with nothing coming in, then what goes in
                 // (solved exactly: no delay in the feedback)
@@ -104,7 +103,7 @@ namespace dsp
                 const auto r1 = G * *s[0] + *s[1];
                 const auto r2 = G2 * *s[0] + (G * *s[1] + *s[2]);
                 const auto r3 = G2 * r1 + (G * *s[2] + *s[3]);
-                const auto u = softClip ((x - k * (b * r3)) * solve);
+                const auto u = softClipSmooth ((x - k * (b * r3)) * solve, *s[4], *s[5]);
 
                 // Each stage's output, written out in full so no stage waits for the one before
                 const auto y1 = G * u + b * *s[0];
@@ -124,10 +123,10 @@ namespace dsp
 
         struct SvfStep
         {
-            static constexpr int states = 2, outputs = 3;
-            static F4 shape (F4 x) { return softClip (x) * F4 (1.0f / 0.7f); }
-            static void step (F4 x, F4 g, F4 a1, F4 k, F4* const (&ic)[2], F4* const (&out)[3])
+            static constexpr int states = 4, outputs = 3;
+            static void step (F4 driven, F4 g, F4 a1, F4 k, F4* const (&ic)[4], F4* const (&out)[3])
             {
+                const auto x = softClipSmooth (driven, *ic[2], *ic[3]) * F4 (1.0f / 0.7f);
                 const auto a2 = g * a1;
                 const auto a3 = g * a2;
                 const auto v3 = x - *ic[1];

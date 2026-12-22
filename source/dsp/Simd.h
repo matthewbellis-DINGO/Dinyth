@@ -168,4 +168,19 @@ namespace dsp
         const auto c2 = c * c;
         return c * (F4 (27.0f) + c2) / (F4 (27.0f) + F4 (9.0f) * c2);
     }
+
+    // Soft clipping makes overtones above half the sample rate, which fold back down as aliasing.
+    // The cure is to clip the straight line between this sample and the last one, and take its
+    // average. Only what the clipper takes off is averaged (Simpson's rule: both ends and the
+    // middle), so a quiet signal goes through untouched, with no delay and no loss of treble.
+    // `last` and `lastTaken` remember the sample before.
+    inline F4 softClipSmooth (F4 x, F4& last, F4& lastTaken)
+    {
+        const auto middle = (x + last) * F4 (0.5f);
+        const auto taken = softClip (x) - x;
+        const auto average = (lastTaken + F4 (4.0f) * (softClip (middle) - middle) + taken) * F4 (1.0f / 6.0f);
+        last = x;
+        lastTaken = taken;
+        return x + average;
+    }
 }

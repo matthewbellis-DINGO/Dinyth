@@ -155,8 +155,8 @@ namespace dsp
     // so it saturates gently and can whistle (self-oscillate) without blowing up.
     struct LadderFilter
     {
-        float s[4] {};
-        void reset() { s[0] = s[1] = s[2] = s[3] = 0.0f; }
+        float s[6] {}; // the four stages, and what the clipper needs to remember
+        void reset() { std::fill (std::begin (s), std::end (s), 0.0f); }
 
         // Per sample: k: resonance, 0 to 4 (4 = self-oscillation). drive: gain on the way in.
         static void process (const FilterLane* lanes, int count, const float* k, const float* drive, int from, int n);
@@ -165,8 +165,8 @@ namespace dsp
     // A 2-pole state-variable filter (Andrew Simper / Cytomic's design): low, band and high.
     struct SvfFilter
     {
-        float ic[2] {};
-        void reset() { ic[0] = ic[1] = 0.0f; }
+        float ic[4] {}; // the two stages, and what the clipper needs to remember
+        void reset() { std::fill (std::begin (ic), std::end (ic), 0.0f); }
 
         // Per sample: k: 1 / Q. drive: gain on the way in, before its own soft clipper.
         static void process (const FilterLane* lanes, int count, const float* k, const float* drive, int from, int n);

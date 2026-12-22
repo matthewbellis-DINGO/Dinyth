@@ -467,13 +467,18 @@ namespace dsp
         oversampler->initProcessing ((size_t) maxBlock);
 
         mix.setSize (2, maxBlock);
+        // The oversampler owns the buffer the voices play into, and it never moves. Ask for it once:
+        // turning silence into more silence every block would only cost time.
+        mix.clear();
+        juce::dsp::AudioBlock<float> whole (mix.getArrayOfWritePointers(), 2, (size_t) maxBlock);
+        auto os = oversampler->processSamplesUp (whole);
+        osLeft = os.getChannelPointer (0);
+        osRight = os.getChannelPointer (1);
         jassert (chunkSize <= maxChunk);
 
         for (int i = 0; i < voiceSlots; ++i)
             voices[i].prepare (i);
-        heldNotes.reserve (128);
-        heldVelocities.reserve (128);
-        heldCounts.reserve (128);
+        heldKeys.reserve (128);
 
         // The knob smoothers: 15 ms, worked out per sample and applied per chunk with ramps
         smoothPerSample = std::exp (-1.0f / (0.015f * osRate));
@@ -505,9 +510,7 @@ namespace dsp
     {
         for (auto& v : voices)
             v.kill();
-        heldNotes.clear();
-        heldVelocities.clear();
-        heldCounts.clear();
+        heldKeys.clear();
         sustainPedal = false;
         modWheel = 0.0f;
         bendTarget = 0.0f;
@@ -521,6 +524,9 @@ namespace dsp
             h.reset();
         for (auto& t : driveTone)
             t.reset();
+        for (auto& c : driveClip)
+            c.reset();
+        quiet = false;
         firstChunk = true;
         firstSlice = true;
         lfoBlend = 1.0f;
@@ -556,8 +562,7 @@ namespace dsp
 
         if (params.voiceMode != lastVoiceMode)
         {
-            allNotesOff (false);
-            lastVoiceMode = params.voiceMode;
+            changeVoiceMode (params);
         }
 
         for (int start = 0; start < numSamples; start += maxBlock)
@@ -587,11 +592,10 @@ namespace dsp
     void SynthEngine::processSlice (int start, int numSamples, const juce::MidiBuffer& midi, const EngineParams& params, bool lastSlice)
     {
         juce::dsp::AudioBlock<float> block (mix.getArrayOfWritePointers(), 2, (size_t) numSamples);
-        block.clear();
-        auto os = oversampler->processSamplesUp (block);
-        os.clear();
-        osLeft = os.getChannelPointer (0);
-        osRight = os.getChannelPointer (1);
+        const auto osLength = numSamples * osFactor;
+        std::fill (osLeft, osLeft + osLength, 0.0f);
+        std::fill (osRight, osRight + osLength, 0.0f);
+        auto playing = std::any_of (std::begin (voices), std::end (voices), [] (const Voice& v) { return v.isActive(); });
 
         int cursor = 0;
         for (const auto metadata : midi)
@@ -610,11 +614,20 @@ namespace dsp
             cursor = position;
             eventTime = sampleClock + position;
             handleMidi (metadata.getMessage(), params);
+            playing = playing || std::any_of (std::begin (voices), std::end (voices), [] (const Voice& v) { return v.isActive(); });
         }
         renderVoices (cursor * osFactor, numSamples * osFactor, params);
 
+        // Nothing playing, and the filters below have gone quiet too (only the effects are still
+        // ringing): there's nothing to filter
+        if (! playing && quiet)
+        {
+            block.clear();
+            firstSlice = true; // the knobs below jump to where they are when a note comes
+            return;
+        }
+
         // The high-pass filter and the drive run at the high rate too, so the drive stays clean
-        const auto osLength = numSamples * osFactor;
         const auto character = params.macroCharacter;
         const auto driveWanted = params.driveOn || character > 0.001f;
         const auto amountTarget = juce::jlimit (0.0f, 1.0f, (params.driveOn ? params.driveAmount : 0.0f) + 0.5f * character);
@@ -622,6 +635,8 @@ namespace dsp
         {
             hpfKnob.reset (params.hpf);
             driveToneKnob.reset (params.driveTone);
+            driveMix.reset (driveWanted ? 1.0f : 0.0f);
+            driveAmount.reset (amountTarget);
             firstSlice = false;
         }
 
@@ -669,7 +684,7 @@ namespace dsp
                 {
                     auto* data = ch == 0 ? osLeft : osRight;
                     const auto x = hpf[ch].process (data[i]);
-                    const auto driven = driveTone[ch].process ((softClip (x * gain + bias) - offset) * makeup);
+                    const auto driven = driveTone[ch].process ((driveClip[ch].process (x * gain + bias) - offset) * makeup);
                     data[i] = x + (driven - x) * mixAmount;
                 }
             }
@@ -687,6 +702,7 @@ namespace dsp
         }
 
         oversampler->processSamplesDown (block);
+        quiet = ! playing && mix.getMagnitude (0, numSamples) < 1.0e-8f;
     }
 
     void SynthEngine::renderVoices (int osStart, int osEnd, const EngineParams& params)
@@ -958,6 +974,98 @@ namespace dsp
             resetControllers();
     }
 
+    // Poly, Mono or Legato was picked (by hand, or by a preset): the keys still held carry on in
+    // the new mode. The old voices let go as usual while the new ones start.
+    void SynthEngine::changeVoiceMode (const EngineParams& params)
+    {
+        const auto oneVoiceBoth = lastVoiceMode > 0 && params.voiceMode > 0;
+        lastVoiceMode = params.voiceMode;
+        if (oneVoiceBoth)
+            return; // Mono and Legato only differ in how the next note starts
+        for (auto& v : voices)
+        {
+            v.release();
+            v.note = v.isActive() ? -1 : v.note; // (it only rings out now: no key belongs to it)
+        }
+        if (heldKeys.empty())
+            return;
+        // (a copy: starting a note adds it to the list again)
+        std::copy (heldKeys.begin(), heldKeys.end(), heldBefore.begin());
+        const auto count = (int) heldKeys.size();
+        heldKeys.clear();
+        eventTime = sampleClock;
+        const auto first = params.voiceMode == 0 ? std::max (0, count - maxVoices) : 0;
+        for (int i = 0; i < count; ++i)
+        {
+            const auto& key = heldBefore[(size_t) i];
+            if (params.voiceMode == 0 ? i >= first : i == count - 1)
+                noteOn (key.note, key.velocity, params);
+            else
+                heldKeys.push_back (key);
+            heldKeys.back().count = key.count;
+        }
+        for (auto& v : voices)
+            if (v.keyDown)
+                for (auto& key : heldKeys)
+                    if (key.note == v.note)
+                        v.keyCount = key.count;
+    }
+
+    // The key goes to the end of the list (the newest); held from two places, it counts twice
+    void SynthEngine::holdKey (int note, float velocity)
+    {
+        int holds = 1;
+        for (size_t i = 0; i < heldKeys.size(); ++i)
+            if (heldKeys[i].note == note)
+            {
+                holds = heldKeys[i].count + 1;
+                heldKeys.erase (heldKeys.begin() + (long) i);
+                break;
+            }
+        if (heldKeys.size() < heldKeys.capacity())
+            heldKeys.push_back ({ note, velocity, holds });
+    }
+
+    // True when nothing holds the key any more
+    bool SynthEngine::letGoOfKey (int note)
+    {
+        for (size_t i = 0; i < heldKeys.size(); ++i)
+            if (heldKeys[i].note == note)
+            {
+                if (--heldKeys[i].count > 0)
+                    return false;
+                heldKeys.erase (heldKeys.begin() + (long) i);
+                break;
+            }
+        return true;
+    }
+
+    // All 8 voices are busy: which one gives way? The quietest that's been let go of; then the
+    // oldest that only the pedal holds; then the oldest key, but never the lowest note (losing the
+    // bass is what you'd notice most).
+    Voice* SynthEngine::voiceToSteal()
+    {
+        Voice* best = nullptr;
+        for (auto& v : voices)
+            if (v.isSounding() && v.isReleasing() && (best == nullptr || v.level() < best->level()))
+                best = &v;
+        if (best != nullptr)
+            return best;
+        for (auto& v : voices)
+            if (v.isSounding() && ! v.keyDown && (best == nullptr || v.startedAt < best->startedAt))
+                best = &v;
+        if (best != nullptr)
+            return best;
+        const Voice* lowest = nullptr;
+        for (auto& v : voices)
+            if (v.isSounding() && (lowest == nullptr || v.note < lowest->note))
+                lowest = &v;
+        for (auto& v : voices)
+            if (v.isSounding() && &v != lowest && (best == nullptr || v.startedAt < best->startedAt))
+                best = &v;
+        return best;
+    }
+
     void SynthEngine::resetControllers()
     {
         bendTarget = 0.0f;
@@ -982,9 +1090,10 @@ namespace dsp
 
         // A new phrase (no keys down, none held by the pedal) restarts the LFO's delay and, with
         // Retrig, its wave. The arp's notes all count as one phrase: only its first note restarts it.
-        bool anyKeyDown = ! heldNotes.empty();
+        // (keys really held, not voices: a sound can die away while its key is still down)
+        bool anyKeyDown = ! heldKeys.empty();
         for (auto& v : voices)
-            anyKeyDown = anyKeyDown || v.keyDown || v.sustained;
+            anyKeyDown = anyKeyDown || (v.isActive() && v.sustained);
         if (! anyKeyDown && ! (p.arpOn && p.arpWasRunning))
         {
             if (p.lfoRetrig)
@@ -999,6 +1108,8 @@ namespace dsp
 
         const auto glideOn = Params::glideSeconds (p.glide) >= 0.0005f;
         const auto stack = juce::jlimit (1, 4, p.stackVoices);
+        const auto wasHeld = ! heldKeys.empty();
+        holdKey (note, velocity);
 
         if (p.voiceMode == 0)
         {
@@ -1020,15 +1131,7 @@ namespace dsp
                     voice = free;
                 else
                 {
-                    // All 8 busy: take the quietest released note, or else the oldest
-                    Voice* victim = nullptr;
-                    for (auto& v : voices)
-                        if (v.isSounding() && v.isReleasing() && (victim == nullptr || v.level() < victim->level()))
-                            victim = &v;
-                    if (victim == nullptr)
-                        for (auto& v : voices)
-                            if (v.isSounding() && (victim == nullptr || v.startedAt < victim->startedAt))
-                                victim = &v;
+                    auto* victim = voiceToSteal();
                     if (free != nullptr && victim != nullptr)
                     {
                         victim->fadeOutForSteal (stealFadeSamples); // it fades on its own voice...
@@ -1059,21 +1162,6 @@ namespace dsp
         else
         {
             const auto legato = p.voiceMode == 2;
-            const auto wasHeld = ! heldNotes.empty();
-            int holds = 1;
-            for (size_t i = 0; i < heldNotes.size(); ++i)
-                if (heldNotes[i] == note)
-                {
-                    holds = heldCounts[i] + 1;
-                    heldNotes.erase (heldNotes.begin() + (long) i);
-                    heldVelocities.erase (heldVelocities.begin() + (long) i);
-                    heldCounts.erase (heldCounts.begin() + (long) i);
-                    break;
-                }
-            heldNotes.push_back (note);
-            heldVelocities.push_back (velocity);
-            heldCounts.push_back (holds);
-
             auto& voice = voices[0];
             for (int i = 1; i < voiceSlots; ++i)
                 if (voices[i].isActive())
@@ -1096,6 +1184,7 @@ namespace dsp
 
     void SynthEngine::noteOff (int note, const EngineParams& p)
     {
+        const auto letGo = letGoOfKey (note);
         if (p.voiceMode == 0)
         {
             for (auto& v : voices)
@@ -1113,32 +1202,24 @@ namespace dsp
                 }
             return;
         }
-
-        for (size_t i = 0; i < heldNotes.size(); ++i)
-            if (heldNotes[i] == note)
-            {
-                if (--heldCounts[i] > 0)
-                    return; // still held from somewhere else
-                heldNotes.erase (heldNotes.begin() + (long) i);
-                heldVelocities.erase (heldVelocities.begin() + (long) i);
-                heldCounts.erase (heldCounts.begin() + (long) i);
-                break;
-            }
+        if (! letGo)
+            return; // still held from somewhere else
 
         auto& voice = voices[0];
         if (! voice.isActive() || voice.note != note)
             return;
 
-        if (! heldNotes.empty())
+        if (! heldKeys.empty())
         {
             // Go back to the last key still held
-            const auto back = heldNotes.back();
+            const auto back = heldKeys.back().note;
+            const auto backVelocity = heldKeys.back().velocity;
             if (p.voiceMode == 2)
-                voice.slideTo (back, heldVelocities.back());
+                voice.slideTo (back, backVelocity);
             else
             {
                 const auto glideOn = Params::glideSeconds (p.glide) >= 0.0005f;
-                voice.start (back, heldVelocities.back(), glideOn ? voice.currentPitch() : -1.0f, true, false,
+                voice.start (back, backVelocity, glideOn ? voice.currentPitch() : -1.0f, true, false,
                              juce::jlimit (1, 4, p.stackVoices));
             }
             lastPitch = (float) back;
@@ -1156,15 +1237,12 @@ namespace dsp
     {
         // "Hard" (All Sound Off) is still a 5 ms fade: a cut to zero would click
         for (auto& v : voices)
-            if (v.isActive())
-            {
-                if (hard)
-                    v.fadeOut();
-                else
-                    v.release();
-            }
-        heldNotes.clear();
-        heldVelocities.clear();
-        heldCounts.clear();
+        {
+            if (v.isActive() && hard)
+                v.fadeOut();
+            else
+                v.release();
+        }
+        heldKeys.clear();
     }
 }

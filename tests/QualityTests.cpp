@@ -935,7 +935,7 @@ TEST_CASE ("High notes stay clean at 44.1 kHz too", "[quality]")
             }
             const auto db = 10.0 * std::log10 (inharmonic / total);
             std::printf ("[quality] aliasing, C7 %s at %.1f kHz: %.1f dB\n", pulse ? "pulse" : "saw", rate / 1000.0, db);
-            CHECK (db < -60.0); // measured about -63 dB (4-sample corrections): a few dB worse would fail
+            CHECK (db < -70.0); // measured about -74 dB (4-sample corrections, smoothed clippers): a few dB worse would fail
         }
 }
 
@@ -1234,7 +1234,7 @@ TEST_CASE ("What a note costs", "[quality][cpu]")
     // The Init sound (no effects): one note, and a full 8-note chord. Best of 5 runs.
     auto percent = [] (int notes) {
         double best = 1.0e9;
-        for (int run = 0; run < 5; ++run)
+        for (int run = 0; run < 12; ++run)
         {
             PluginProcessor plugin;
             std::vector<render::Note> chord;

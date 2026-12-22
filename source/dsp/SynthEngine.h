@@ -198,9 +198,18 @@ namespace dsp
 
         Voice voices[voiceSlots];
         uint64_t noteCounter = 0;
-        std::vector<int> heldNotes;      // keys down, oldest first (mono and legato)
-        std::vector<float> heldVelocities;
-        std::vector<int> heldCounts;     // how many sources hold each of those keys
+        struct HeldKey
+        {
+            int note = 0;
+            float velocity = 0.0f;
+            int count = 1; // how many sources hold it (a keyboard and a clip, say)
+        };
+        std::vector<HeldKey> heldKeys;   // keys down now, oldest first, whether or not they still sound
+        std::array<HeldKey, 128> heldBefore {};
+        void holdKey (int note, float velocity);
+        bool letGoOfKey (int note);
+        void changeVoiceMode (const EngineParams& params);
+        Voice* voiceToSteal();
         float lastPitch = -1.0f;
         // Poly glide: notes struck together (each within 30 ms of the last) are one chord. A note
         // glides from the nearest note of the chord (or single note) before, never from a note
@@ -265,6 +274,8 @@ namespace dsp
         // glide sample by sample and the filters are retuned every 16 samples.
         OnePoleHighpass hpf[2];
         OnePoleLowpass driveTone[2];
+        SmoothClipper driveClip[2];
+        bool quiet = false; // no voices, and nothing left in the high-pass, drive or downsampling filters
         Smoother driveAmount, driveMix, hpfKnob, driveToneKnob;
         float tunedHpf = -1.0f, tunedDriveTone = -1.0f;
         int filterClock = 0;

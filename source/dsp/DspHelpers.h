@@ -91,6 +91,23 @@ namespace dsp
         return x * (27.0f + x2) / (27.0f + 9.0f * x2);
     }
 
+    // softClip for one signal, averaged between samples so it hardly aliases (see softClipSmooth
+    // in Simd.h, which does the same sums four at a time)
+    struct SmoothClipper
+    {
+        float last = 0.0f, lastTaken = 0.0f;
+        void reset() { last = lastTaken = 0.0f; }
+        float process (float x)
+        {
+            const auto middle = (x + last) * 0.5f;
+            const auto taken = softClip (x) - x;
+            const auto average = (lastTaken + 4.0f * (softClip (middle) - middle) + taken) * (1.0f / 6.0f);
+            last = x;
+            lastTaken = taken;
+            return x + average;
+        }
+    };
+
     inline float dbToGain (float db) { return std::pow (10.0f, db * 0.05f); }
 
     // A tiny, fast random number generator (xorshift32): the same seed always gives the same numbers

@@ -301,6 +301,7 @@ void PluginProcessor::changeProgramName (int index, const juce::String& newName)
 //==============================================================================
 void PluginProcessor::prepareToPlay (double sampleRate, int samplesPerBlock)
 {
+    bypassGain = 1.0f;
     engine.prepare (sampleRate, samplesPerBlock);
     arp.prepare (sampleRate);
     fx.prepare (sampleRate, samplesPerBlock);
@@ -443,6 +444,15 @@ void PluginProcessor::MidiStore::add (const juce::uint8* data, int numBytes, int
 }
 
 void PluginProcessor::processBlock (juce::AudioBuffer<float>& buffer, juce::MidiBuffer& midi)
+{
+    if (resumingFromBypass)
+        bypassGain = 1.0f; // everything from before is let go below: nothing to fade
+    playParts (buffer, midi);
+    if (bypassGain < 1.0f) // bypassed for less than the fade: back up from where it got to
+        fadeForBypass (buffer, 1.0f);
+}
+
+void PluginProcessor::playParts (juce::AudioBuffer<float>& buffer, juce::MidiBuffer& midi)
 {
     const auto total = buffer.getNumSamples();
     if (total <= biggestPart)
@@ -675,8 +685,6 @@ void PluginProcessor::KeyboardListener::handleNoteOff (juce::MidiKeyboardState*,
 void PluginProcessor::updateKeyboardDisplay()
 {
     showingHostNotes = true;
-    if (displayMissedNotes.exchange (false))
-        keyboardState.allNotesOff (0); // the queue overflowed (no screen for a while): start clean
     audioToScreen.popAll ([this] (const KeyEvent& e) {
         if (e.note < 0)
             keyboardState.allNotesOff (0);
@@ -685,13 +693,35 @@ void PluginProcessor::updateKeyboardDisplay()
         else
             keyboardState.noteOff (1, e.note, 0.0f);
     });
+    // The queue overflowed (the window was closed for a while), so some of the key-ups never made
+    // it: what's lit can't be trusted. (Last, or a note still in the queue would stay lit.)
+    if (displayMissedNotes.exchange (false))
+        keyboardState.allNotesOff (0);
     showingHostNotes = false;
 }
 
-void PluginProcessor::processBlockBypassed (juce::AudioBuffer<float>& buffer, juce::MidiBuffer&)
+void PluginProcessor::processBlockBypassed (juce::AudioBuffer<float>& buffer, juce::MidiBuffer& midi)
 {
+    // Going into bypass: play on for 5 ms while fading out, so it never clicks
+    if (! resumingFromBypass && buffer.getNumSamples() > 0)
+    {
+        playParts (buffer, midi);
+        fadeForBypass (buffer, 0.0f);
+        resumingFromBypass = bypassGain <= 0.0f;
+        return;
+    }
     buffer.clear();
-    resumingFromBypass = true;
+}
+
+void PluginProcessor::fadeForBypass (juce::AudioBuffer<float>& buffer, float target)
+{
+    const auto step = (float) (1.0 / (0.005 * getSampleRate()));
+    for (int i = 0; i < buffer.getNumSamples(); ++i)
+    {
+        bypassGain = target > bypassGain ? std::min (target, bypassGain + step) : std::max (target, bypassGain - step);
+        for (int ch = 0; ch < buffer.getNumChannels(); ++ch)
+            buffer.getWritePointer (ch)[i] *= bypassGain;
+    }
 }
 
 void PluginProcessor::copyScope (std::vector<float>& destination)
@@ -722,6 +752,7 @@ void PluginProcessor::getStateInformation (juce::MemoryBlock& destData)
     state.setProperty ("presetName", presets.getCurrentName(), nullptr);
     state.setProperty ("presetIsUser", presets.currentIsUser(), nullptr);
     state.setProperty ("presetLevel", presets.getLevelDb(), nullptr);
+    state.setProperty ("presetEdited", presets.isEdited(), nullptr);
 
     if (auto xml = state.createXml())
         copyXmlToBinary (*xml, destData);
@@ -739,8 +770,9 @@ void PluginProcessor::setStateInformation (const void* data, int sizeInBytes)
     presets.setCurrentFromProject (state.getProperty ("presetName", "Init").toString(),
                                    (bool) state.getProperty ("presetIsUser", false));
     const auto level = (float) (double) state.getProperty ("presetLevel", 0.0);
+    const auto edited = (bool) state.getProperty ("presetEdited", false);
 
-    for (auto property : { "editorWidth", "editorHeight", "presetName", "presetIsUser", "presetLevel" })
+    for (auto property : { "editorWidth", "editorHeight", "presetName", "presetIsUser", "presetLevel", "presetEdited" })
         state.removeProperty (property, nullptr);
 
     // All at once, like a preset load: the audio thread keeps the old settings until it's done
@@ -751,6 +783,8 @@ void PluginProcessor::setStateInformation (const void* data, int sizeInBytes)
     apvts.replaceState (state);
     presets.applying.store (false);
     presets.changeSequence.fetch_add (1, std::memory_order_acq_rel); // even again
+    presets.rememberAsLoaded (edited);
+    presets.clearHistory(); // undo never goes back past opening a project
 }
 
 //==============================================================================

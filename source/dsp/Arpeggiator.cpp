@@ -39,12 +39,29 @@ namespace dsp
     void Arpeggiator::lineUpWithSong (double beat, double stepBeats, double tolerance, float swing)
     {
         // The next step on the song's grid (swung steps where swing puts them); one due up to
-        // `tolerance` beats ago still counts
-        origin = 0.0;
-        stepIndex = (long) std::floor ((beat - tolerance) / stepBeats) - 1;
-        while (stepTime (stepIndex, stepBeats, swing) < beat - tolerance - 1.0e-9)
+        // `tolerance` beats ago still counts. The grid starts at each bar line, so it's right in
+        // 7/8 too, and after a bar of a different length.
+        barLength = song.beatsPerBar;
+        origin = song.barStartOf (beat - tolerance);
+        stepIndex = std::max (0L, (long) std::floor ((beat - tolerance - origin) / stepBeats) - 1);
+        scheduleNext (stepBeats, swing);
+        while (nextStepBeat < beat - tolerance - 1.0e-9)
+        {
             ++stepIndex;
+            scheduleNext (stepBeats, swing);
+        }
+    }
+
+    void Arpeggiator::scheduleNext (double stepBeats, float swing)
+    {
         nextStepBeat = stepTime (stepIndex, stepBeats, swing);
+        if (barLength > 0.0 && nextStepBeat > origin + barLength - 1.0e-6)
+        {
+            // Into the next bar: the grid starts again there
+            origin += barLength;
+            stepIndex = 0;
+            nextStepBeat = origin;
+        }
     }
 
     void Arpeggiator::buildPattern (const EngineParams& p)
@@ -93,6 +110,7 @@ namespace dsp
         const auto startBeat = hostPlaying ? tempo.ppqAtBlockStart : internalBeat;
         const auto stepBeats = Params::arpRateBeats (p.arpRate);
         blockInternalBeat = internalBeat;
+        song = tempo;
         blockBeatsPerSample = beatsPerSample;
         output.clear();
 
@@ -167,7 +185,11 @@ namespace dsp
         // The song started, stopped, or jumped (a loop, or a click on the timeline):
         // line the grid up with the new clock
         const auto jumped = hostPlaying && wasHostPlaying && std::abs (startBeat - clockEnd) > 0.01;
-        if (running && (hostPlaying != wasHostPlaying || jumped))
+        // Or the bars moved under the grid (a time signature change)
+        const auto barsAhead = hostPlaying ? (origin - tempo.barStartPpq) / std::max (0.125, tempo.beatsPerBar) : 0.0;
+        const auto barsMoved = hostPlaying && wasHostPlaying && std::abs (barsAhead - std::round (barsAhead)) > 1.0e-4;
+        barLength = hostPlaying ? tempo.beatsPerBar : 0.0;
+        if (running && (hostPlaying != wasHostPlaying || jumped || barsMoved))
         {
             // The note that's sounding keeps the rest of its length, on the new clock
             if (noteOn >= 0)
@@ -183,7 +205,7 @@ namespace dsp
                 if (gapBeats * 60.0 / bpm < 0.03 && gapBeats < 0.5 * stepBeats)
                 {
                     ++stepIndex;
-                    nextStepBeat = stepTime (stepIndex, stepBeats, p.arpSwing);
+                    scheduleNext (stepBeats, p.arpSwing);
                 }
             }
             else
@@ -439,7 +461,7 @@ namespace dsp
             output.addEvent (juce::MidiMessage::noteOff (1, previous), sample);
 
         ++stepIndex;
-        nextStepBeat = stepTime (stepIndex, stepBeats, p.arpSwing);
+        scheduleNext (stepBeats, p.arpSwing);
         if (nextStepBeat <= stepBeat)
             nextStepBeat = stepBeat + stepBeats;
 

@@ -91,6 +91,13 @@ struct TempoInfo
     int restartSample = -1;
     double ppqBeforeRestart = 0.0;
 
+    // The start of the bar that a beat is in
+    double barStartOf (double beat) const
+    {
+        const auto length = beatsPerBar > 0.0 ? beatsPerBar : 4.0;
+        return barStartPpq + std::floor ((beat - barStartPpq) / length + 1.0e-9) * length;
+    }
+
     // Where the clock is at a sample of this block
     double ppqAt (double sample, double beatsPerSample) const
     {

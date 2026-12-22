@@ -881,7 +881,11 @@ TEST_CASE ("Bypassing Dinyth never leaves a note stuck", "[host]")
         midi.addEvent (juce::MidiMessage::noteOff (1, 60), 0);
         buffer.clear();
         plugin.processBlockBypassed (buffer, midi); // the host bypasses Dinyth just as the key is let go
-        CHECK (buffer.getMagnitude (0, 512) < 1.0e-9f); // bypassed: silent (it's an instrument)
+        // Bypassed: silent (it's an instrument), after a 5 ms fade so it doesn't click
+        CHECK (buffer.getMagnitude (240, 512 - 240) < 1.0e-9f);
+        midi.clear();
+        plugin.processBlockBypassed (buffer, midi);
+        CHECK (buffer.getMagnitude (0, 512) < 1.0e-9f);
         midi.clear();
         for (int b = 0; b < 400; ++b) // 4 s after switching back on
         {

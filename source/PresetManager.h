@@ -17,10 +17,25 @@ const std::vector<FactoryPreset>& factoryPresets();
 
 // Loads, saves, steps through and invents presets.
 // Every preset is a full set of settings, so loading one never leaves bits of the last one behind.
-class PresetManager
+class PresetManager : private juce::AudioProcessorListener
 {
 public:
     explicit PresetManager (juce::AudioProcessorValueTreeState&);
+    ~PresetManager() override;
+
+    // Undo and redo, for everything that changes the sound: knobs, presets, Random. (Volume is
+    // yours: undo never moves it.) Turning one knob for a while is one step.
+    bool canUndo() const;
+    bool canRedo() const;
+    void undo();
+    void redo();
+    void clearHistory();
+    static constexpr int maxUndoSteps = 50;
+
+    // True when the sound isn't what the loaded preset was any more
+    bool isEdited() const;
+    // The settings are now exactly the loaded preset (or were edited, says a reopened project)
+    void rememberAsLoaded (bool alreadyEdited);
 
     struct Entry
     {
@@ -95,6 +110,36 @@ private:
     void step (int direction);
 
     void setCurrent (const juce::String& name, int factoryIndex, const juce::File& file);
+
+    // Every setting as knob positions (0 to 1), in the plugin's order, and which preset it is
+    struct Snapshot
+    {
+        std::vector<float> positions, loaded;
+        bool editedBefore = false;
+        float levelDb = 0.0f;
+        juce::String name;
+        int factoryIndex = 0;
+        juce::File file;
+    };
+    std::vector<float> positionsNow() const;
+    static bool samePositions (const std::vector<float>& a, const std::vector<float>& b);
+    Snapshot takeSnapshot() const;
+    void restore (const Snapshot&);
+    void aboutToReplaceSound(); // a preset or Random is coming: keep what's here for undo
+    void pushUndo (Snapshot&&);
+
+    void audioProcessorParameterChanged (juce::AudioProcessor*, int, float) override {}
+    void audioProcessorChanged (juce::AudioProcessor*, const ChangeDetails&) override {}
+    void audioProcessorParameterChangeGestureBegin (juce::AudioProcessor*, int index) override;
+    void audioProcessorParameterChangeGestureEnd (juce::AudioProcessor*, int index) override;
+
+    mutable juce::CriticalSection historyLock; // (a host may reopen a project on any thread)
+    std::vector<Snapshot> undoSteps, redoSteps;
+    std::unique_ptr<Snapshot> beforeGesture;
+    int gestures = 0, lastGestureIndex = -1;
+    juce::uint32 lastGestureTime = 0;
+    std::vector<float> loadedPositions; // what the preset was when it was loaded
+    bool editedWhenOpened = false;
 
     juce::AudioProcessorValueTreeState& apvts;
     static constexpr int notInList = -2; // a Random sound

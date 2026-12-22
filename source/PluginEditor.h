@@ -16,10 +16,13 @@ public:
 
     void showPage (int index);
     void openSaveBoxForTests() { savePreset(); }
+    bool keyPressed (const juce::KeyPress&) override;
+    void focusGained (FocusChangeType) override { keyboard.grabKeyboardFocus(); }
 
 private:
     void timerCallback() override;
     void showPresetMenu();
+    void refreshPresetBar();
     void savePreset();
 
     PluginProcessor& processor;
@@ -27,7 +30,7 @@ private:
     HelpBar helpBar;
 
     // The preset bar along the top
-    juce::TextButton previous { "<" }, next { ">" }, presetName, save { "Save" }, randomise { "Random" };
+    juce::TextButton previous { "<" }, next { ">" }, presetName, save { "Save" }, randomise { "Random" }, undo { "Undo" }, redo { "Redo" };
     std::unique_ptr<Knob> volume;
 
     // The page tabs

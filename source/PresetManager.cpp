@@ -4,6 +4,167 @@
 
 PresetManager::PresetManager (juce::AudioProcessorValueTreeState& state) : apvts (state)
 {
+    loadedPositions = positionsNow();
+    apvts.processor.addListener (this);
+}
+
+PresetManager::~PresetManager() { apvts.processor.removeListener (this); }
+
+//==============================================================================
+// Undo, redo and the "edited" mark
+std::vector<float> PresetManager::positionsNow() const
+{
+    std::vector<float> positions;
+    positions.reserve ((size_t) apvts.processor.getParameters().size());
+    for (auto* param : apvts.processor.getParameters())
+    {
+        auto* p = dynamic_cast<juce::RangedAudioParameter*> (param);
+        // (Volume is left out: it's never part of a sound)
+        positions.push_back (p != nullptr && p->getParameterID() != Params::ID::masterVolume ? p->getValue() : 0.0f);
+    }
+    return positions;
+}
+
+bool PresetManager::samePositions (const std::vector<float>& a, const std::vector<float>& b)
+{
+    if (a.size() != b.size())
+        return false;
+    for (size_t i = 0; i < a.size(); ++i)
+        if (std::abs (a[i] - b[i]) > 1.0e-4f)
+            return false;
+    return true;
+}
+
+bool PresetManager::isEdited() const
+{
+    const juce::ScopedLock lock (historyLock);
+    return editedWhenOpened || ! samePositions (positionsNow(), loadedPositions);
+}
+
+void PresetManager::rememberAsLoaded (bool alreadyEdited)
+{
+    const juce::ScopedLock lock (historyLock);
+    loadedPositions = positionsNow();
+    editedWhenOpened = alreadyEdited;
+}
+
+PresetManager::Snapshot PresetManager::takeSnapshot() const
+{
+    Snapshot s;
+    s.positions = positionsNow();
+    s.loaded = loadedPositions;
+    s.editedBefore = editedWhenOpened;
+    s.levelDb = levelDb.load();
+    const juce::SpinLock::ScopedLockType lock (currentLock);
+    s.name = currentName;
+    s.factoryIndex = currentFactory;
+    s.file = currentFile;
+    return s;
+}
+
+void PresetManager::restore (const Snapshot& s)
+{
+    changeSequence.fetch_add (1, std::memory_order_acq_rel); // odd: the audio thread waits (see applyAll)
+    applying.store (true);
+    const auto& params = apvts.processor.getParameters();
+    for (int i = 0; i < std::min (params.size(), (int) s.positions.size()); ++i)
+        if (auto* p = dynamic_cast<juce::RangedAudioParameter*> (params[i]))
+            if (p->getParameterID() != Params::ID::masterVolume && ! juce::approximatelyEqual (p->getValue(), s.positions[(size_t) i]))
+                p->setValueNotifyingHost (s.positions[(size_t) i]);
+    levelDb.store (safeLevel (s.levelDb));
+    applying.store (false);
+    changeSequence.fetch_add (1, std::memory_order_acq_rel);
+    loadedPositions = s.loaded;
+    editedWhenOpened = s.editedBefore;
+    setCurrent (s.name, s.factoryIndex, s.file);
+}
+
+void PresetManager::pushUndo (Snapshot&& s)
+{
+    undoSteps.push_back (std::move (s));
+    if ((int) undoSteps.size() > maxUndoSteps)
+        undoSteps.erase (undoSteps.begin());
+    redoSteps.clear();
+}
+
+void PresetManager::aboutToReplaceSound()
+{
+    const juce::ScopedLock lock (historyLock);
+    pushUndo (takeSnapshot());
+    beforeGesture.reset();
+    lastGestureIndex = -1;
+}
+
+bool PresetManager::canUndo() const
+{
+    const juce::ScopedLock lock (historyLock);
+    return ! undoSteps.empty();
+}
+
+bool PresetManager::canRedo() const
+{
+    const juce::ScopedLock lock (historyLock);
+    return ! redoSteps.empty();
+}
+
+void PresetManager::undo()
+{
+    const juce::ScopedLock lock (historyLock);
+    if (undoSteps.empty())
+        return;
+    redoSteps.push_back (takeSnapshot());
+    const auto step = std::move (undoSteps.back());
+    undoSteps.pop_back();
+    restore (step);
+    beforeGesture.reset();
+    lastGestureIndex = -1;
+}
+
+void PresetManager::redo()
+{
+    const juce::ScopedLock lock (historyLock);
+    if (redoSteps.empty())
+        return;
+    undoSteps.push_back (takeSnapshot());
+    const auto step = std::move (redoSteps.back());
+    redoSteps.pop_back();
+    restore (step);
+    beforeGesture.reset();
+    lastGestureIndex = -1;
+}
+
+void PresetManager::clearHistory()
+{
+    const juce::ScopedLock lock (historyLock);
+    undoSteps.clear();
+    redoSteps.clear();
+    beforeGesture.reset();
+    lastGestureIndex = -1;
+}
+
+// Every control on screen says when you take hold of it and when you let go
+void PresetManager::audioProcessorParameterChangeGestureBegin (juce::AudioProcessor*, int)
+{
+    const juce::ScopedLock lock (historyLock);
+    if (gestures++ == 0)
+        beforeGesture = std::make_unique<Snapshot> (takeSnapshot());
+}
+
+void PresetManager::audioProcessorParameterChangeGestureEnd (juce::AudioProcessor*, int index)
+{
+    const juce::ScopedLock lock (historyLock);
+    gestures = std::max (0, gestures - 1);
+    if (gestures > 0 || beforeGesture == nullptr)
+        return;
+    const auto before = std::move (beforeGesture);
+    if (samePositions (before->positions, positionsNow()))
+        return; // nothing moved
+    // The mouse wheel is a flurry of tiny turns: they're one step
+    const auto now = juce::Time::getMillisecondCounter();
+    if (index != lastGestureIndex || now - lastGestureTime > 500 || undoSteps.empty())
+        pushUndo (std::move (*before));
+    lastGestureIndex = index;
+    lastGestureTime = now;
 }
 
 namespace
@@ -111,7 +272,9 @@ PresetManager::Values PresetManager::currentValues() const
 
 void PresetManager::applyMeasured (const Values& values, float newLevelDb, const juce::String& name)
 {
+    aboutToReplaceSound();
     applyAll (values, newLevelDb);
+    rememberAsLoaded (false);
     setCurrent (name, notInList, {});
 }
 
@@ -161,7 +324,9 @@ void PresetManager::setCurrentFromProject (const juce::String& name, bool isUser
 
 void PresetManager::loadInit()
 {
+    aboutToReplaceSound();
     resetToDefaults();
+    rememberAsLoaded (false);
     setCurrent ("Init", 0, {});
 }
 
@@ -171,7 +336,9 @@ void PresetManager::loadFactory (int index)
     if (index < 0 || index >= (int) factory.size())
         return;
 
+    aboutToReplaceSound();
     applyAll (factory[(size_t) index].values, factory[(size_t) index].levelDb);
+    rememberAsLoaded (false);
     setCurrent (factory[(size_t) index].name, index, {});
 }
 
@@ -189,8 +356,10 @@ bool PresetManager::loadUserFile (const juce::File& file)
         if (values.back().first == Params::ID::masterVolume)
             oldStyleVolume = values.back().second;
     }
+    aboutToReplaceSound();
     // Presets saved before levels existed kept their level in Volume
     applyAll (values, xml->hasAttribute ("level") ? (float) xml->getDoubleAttribute ("level") : oldStyleVolume);
+    rememberAsLoaded (false);
     setCurrent (file.getFileNameWithoutExtension(), -1, file);
     return true;
 }
@@ -223,6 +392,7 @@ bool PresetManager::saveUser (const juce::String& rawName)
         return false;
     if (! xml.writeTo (userFileFor (name)))
         return false;
+    rememberAsLoaded (false);
     setCurrent (name, -1, userFileFor (name));
     return true;
 }

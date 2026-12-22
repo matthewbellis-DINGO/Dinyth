@@ -231,7 +231,7 @@ namespace dsp
         for (auto& l : line)
             l.setMaxSamples ((int) (0.03f * sampleRate));
         wowNoise.setCutoff (1.2f, sampleRate);
-        wet.setTime (0.01f, sampleRate);
+        wet.setTime (0.02f, sampleRate);
         depthWow.setTime (0.1f, sampleRate);
         depthFlutter.setTime (0.1f, sampleRate);
         ageAmount.setTime (0.05f, sampleRate);
@@ -792,6 +792,8 @@ namespace dsp
             return;
 
         const auto blendStep = 1.0f / (0.02f * sampleRate);
+        const auto pumpsPerBar = tempo.beatsPerBar / cycleBeats;
+        const auto cutShort = std::abs (pumpsPerBar - std::round (pumpsPerBar)) > 1.0e-6;
         for (int i = 0; i < numSamples; ++i)
         {
             const auto d = depth.process (on ? amount : 0.0f);
@@ -802,7 +804,15 @@ namespace dsp
             }
             const auto beat = restartAt >= 0 && i >= restartAt ? tempo.ppqAtBlockStart + i * beatsPerSample
                                                                 : startBeat + i * beatsPerSample;
-            const auto cycles = beat / cycleBeats;
+            // Counted from the bar line, so every bar starts with a pump, in 7/8 too
+            const auto bar = tempo.barStartOf (beat);
+            if (cutShort && std::abs (bar - lastBar) > 1.0e-6)
+            {
+                duckFrom = lastDuck; // the last pump of the bar was cut short: glide over
+                duckBlend = 0.0f;
+            }
+            lastBar = bar;
+            const auto cycles = (beat - bar) / cycleBeats;
             const auto phase = (float) (cycles - std::floor (cycles)); // 0 to 1, also before bar 1
             // A quick dip at the start of each beat, then a smooth swell back up
             auto duck = phase < 0.015f ? phase / 0.015f : std::exp (-(phase - 0.015f) * 7.0f);

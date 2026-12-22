@@ -27,7 +27,8 @@ Knob::Knob (UiContext& context, const juce::String& paramID, Size s, const juce:
 
     attachment = std::make_unique<juce::AudioProcessorValueTreeState::SliderAttachment> (context.apvts, paramID, slider);
 
-    if (auto* param = context.apvts.getParameter (paramID))
+    param = context.apvts.getParameter (paramID);
+    if (param != nullptr)
         slider.setDoubleClickReturnValue (true, param->convertFrom0to1 (param->getDefaultValue()));
 
     slider.onValueChange = [this] { repaint(); };
@@ -62,10 +63,67 @@ void Knob::mouseExit (const juce::MouseEvent&)
     repaint();
 }
 
+void Knob::mouseUp (const juce::MouseEvent& e)
+{
+    if (e.eventComponent == this && ! e.mouseWasDraggedSinceMouseDown() && nameArea().contains (e.getPosition()))
+        startTyping();
+}
+
+void Knob::startTyping()
+{
+    if (param == nullptr || typing != nullptr)
+        return;
+    typing = std::make_unique<juce::TextEditor>();
+    typing->setBounds (nameArea());
+    typing->setJustification (juce::Justification::centred);
+    typing->setIndents (1, 1);
+    typing->setFont (Theme::font (13.0f, true));
+    typing->setColour (juce::TextEditor::backgroundColourId, Theme::knobBodyDark);
+    typing->setColour (juce::TextEditor::textColourId, Theme::gold);
+    typing->setColour (juce::TextEditor::outlineColourId, Theme::gold);
+    typing->setColour (juce::TextEditor::focusedOutlineColourId, Theme::gold);
+    typing->setText (slider.getTextFromValue (slider.getValue()), false);
+    addAndMakeVisible (*typing);
+    typing->selectAll();
+    // (the box can't be deleted from inside its own callback: do it just after)
+    juce::Component::SafePointer<Knob> safe (this);
+    auto finish = [safe] (bool keep) {
+        juce::MessageManager::callAsync ([safe, keep] {
+            if (safe != nullptr)
+                safe->finishTyping (keep);
+        });
+    };
+    typing->onReturnKey = [finish] { finish (true); };
+    typing->onFocusLost = [finish] { finish (true); };
+    typing->onEscapeKey = [finish] { finish (false); };
+    if (isShowing())
+        typing->grabKeyboardFocus();
+}
+
+void Knob::finishTyping (bool keep)
+{
+    if (typing == nullptr)
+        return;
+    const auto text = typing->getText().trim();
+    typing.reset();
+    repaint();
+    if (! keep || text.isEmpty() || text == slider.getTextFromValue (slider.getValue()))
+        return;
+    const auto position = juce::jlimit (0.0f, 1.0f, param->getValueForText (text));
+    // Words that aren't a value ("loud") change nothing
+    if (! text.containsAnyOf ("0123456789") && ! param->getText (position, 64).equalsIgnoreCase (text))
+        return;
+    param->beginChangeGesture();
+    param->setValueNotifyingHost (position);
+    param->endChangeGesture();
+}
+
 void Knob::paint (juce::Graphics& g)
 {
+    if (typing != nullptr)
+        return;
     const auto showValue = hovering || slider.isMouseButtonDown();
-    auto area = getLocalBounds().removeFromBottom (size == Size::big ? 22 : 18);
+    const auto area = nameArea();
     g.setFont (Theme::font (size == Size::big ? 15.0f : (size == Size::small ? 12.0f : 13.0f), true));
     g.setColour (showValue ? Theme::gold : Theme::text);
     g.drawFittedText (showValue ? slider.getTextFromValue (slider.getValue()) : name, area, juce::Justification::centred, 1, 0.8f);

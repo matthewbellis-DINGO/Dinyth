@@ -20,7 +20,7 @@ public:
     bool isBusesLayoutSupported (const BusesLayout& layouts) const override;
 
     void processBlock (juce::AudioBuffer<float>&, juce::MidiBuffer&) override;
-    // Bypassed: silence. Coming back, everything from before is let go (keys and the pedal may
+    // Bypassed: a 5 ms fade, then silence. Coming back, everything from before is let go (keys and the pedal may
     // have been released while we weren't listening) and old echoes are forgotten.
     void processBlockBypassed (juce::AudioBuffer<float>&, juce::MidiBuffer&) override;
     using AudioProcessor::processBlock;
@@ -144,6 +144,9 @@ private:
     bool sleeping = false;
     bool hostWasPlaying = false;
     bool resumingFromBypass = false;
+    float bypassGain = 1.0f; // fades to 0 going into bypass
+    void playParts (juce::AudioBuffer<float>& buffer, juce::MidiBuffer& midi);
+    void fadeForBypass (juce::AudioBuffer<float>& buffer, float target);
     double hostPpqEnd = 0.0; // where the song had got to at the end of the last block it played
     long long countedBars = 0;  // our own bar count, for hosts that don't give one
     double lastBarStartPpq = 0.0;

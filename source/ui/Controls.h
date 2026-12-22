@@ -28,7 +28,7 @@ private:
 };
 
 // A knob with its name underneath. Shows the value while you hover or turn it.
-// Double-click puts it back to where it started.
+// Double-click puts it back to where it started. Click its name to type a value.
 class Knob : public juce::Component
 {
 public:
@@ -41,6 +41,12 @@ public:
     void resized() override;
     void mouseEnter (const juce::MouseEvent&) override;
     void mouseExit (const juce::MouseEvent&) override;
+    void mouseUp (const juce::MouseEvent&) override;
+
+    // Type a value in place of the name: Enter sets it, Escape changes nothing
+    void startTyping();
+    juce::TextEditor* typingBox() const { return typing.get(); }
+    void finishTyping (bool keep);
 
     // The size this knob wants to be
     static juce::Point<int> preferredSize (Size);
@@ -51,6 +57,9 @@ private:
     Size size;
     juce::String name;
     bool hovering = false;
+    juce::Rectangle<int> nameArea() const { return getLocalBounds().removeFromBottom (size == Size::big ? 22 : 18); }
+    juce::RangedAudioParameter* param = nullptr;
+    std::unique_ptr<juce::TextEditor> typing;
     std::unique_ptr<juce::AudioProcessorValueTreeState::SliderAttachment> attachment;
     HelpHover help;
 };

@@ -65,7 +65,10 @@ namespace dsp
         double noteOffBeat = 0.0;
         long stepIndex = 0;         // which grid step comes next (odd steps get the swing)
         long patternIndex = 0;      // where in the pattern we are
-        double origin = 0.0;        // where the grid starts (0 when following the song)
+        double origin = 0.0;        // where the grid starts (this bar, when following the song)
+        double barLength = 4.0;     // the grid starts again at every bar line (0 = never: our own clock)
+        TempoInfo song;             // this block's song position and time signature
+        void scheduleNext (double stepBeats, float swing);
         double nextStepBeat = 0.0;
         double lastStepBeats = 0.25;
         double internalBeat = 0.0;  // our own clock, for when the song isn't playing

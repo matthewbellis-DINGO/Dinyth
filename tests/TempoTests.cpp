@@ -849,3 +849,87 @@ TEST_CASE ("With the song stopped, the pump, synced LFO and arp follow your firs
         CHECK (found == 4);
     }
 }
+
+TEST_CASE ("The arp and pump start from the bar line in every time signature", "[tempo]")
+{
+    // 7/8 at 1/4, 5/8 at 1/4, 3/4 with a half-note pump...: the steps don't fit the bar, so the
+    // grid starts again at each bar line. Then a song whose time signature changes half way.
+    struct Signature { double beats; const char* name; };
+    int checked = 0;
+    for (auto sig : { Signature { 4.0, "4/4" }, { 3.0, "3/4" }, { 3.5, "7/8" }, { 2.5, "5/8" }, { 5.0, "5/4" }, { 1.75, "7/16" } })
+        for (auto block : { 64, 441, 2048 })
+            for (int rate = 0; rate < 6; ++rate)
+                for (auto change : { false, true })
+                {
+                    INFO (sig.name << ", block " << block << ", rate " << Params::arpRateChoices[rate] << (change ? ", after a 4/4 bar and a 5/8 bar" : ""));
+                    // The bar lines
+                    std::vector<double> bars { 0.0 };
+                    if (change)
+                        bars = { 0.0, 4.0, 6.5 };
+                    while (bars.back() < 24.0)
+                        bars.push_back (bars.back() + sig.beats);
+                    auto barAt = [&] (double beat) {
+                        size_t b = 0;
+                        while (b + 1 < bars.size() && bars[b + 1] <= beat + 1.0e-9)
+                            ++b;
+                        return b;
+                    };
+                    const auto stepBeats = Params::arpRateBeats (rate);
+                    const auto perSample = 124.0 / 60.0 / 48000.0;
+                    dsp::Arpeggiator arp;
+                    arp.prepare (48000.0);
+                    dsp::Pump pump;
+                    pump.prepare (48000.0f);
+                    EngineParams p;
+                    p.arpOn = true;
+                    p.arpGate = 0.5f;
+                    p.arpRate = rate;
+                    std::vector<double> ons;
+                    std::vector<float> l, r, level;
+                    for (long long start = 0; (double) start * perSample < 20.0; start += block)
+                    {
+                        TempoInfo t;
+                        t.bpm = 124.0;
+                        t.isPlaying = true;
+                        t.ppqAtBlockStart = (double) start * perSample;
+                        const auto b = barAt (t.ppqAtBlockStart);
+                        t.barStartPpq = bars[b];
+                        t.beatsPerBar = bars[b + 1] - bars[b];
+                        juce::MidiBuffer midi;
+                        if (start == 0)
+                            for (auto n : { 48, 52, 55 })
+                                midi.addEvent (juce::MidiMessage::noteOn (1, n, 0.8f), 0);
+                        for (const auto m : arp.process (midi, block, p, t))
+                            if (m.getMessage().isNoteOn())
+                                ons.push_back (t.ppqAtBlockStart + m.samplePosition * perSample);
+                        l.assign ((size_t) block, 1.0f);
+                        r = l;
+                        pump.process (l.data(), r.data(), block, 1.0f, Params::pumpRateBeats (rate % 3), t, true);
+                        level.insert (level.end(), l.begin(), l.end());
+                    }
+                    // Exactly the notes that fit, bar by bar, each on time (a bar of a new length
+                    // inside a block is only known from the next block: allow for it there)
+                    std::vector<double> expected;
+                    for (size_t b = 0; b + 1 < bars.size(); ++b)
+                        for (int i = 0; bars[b] + i * stepBeats < bars[b + 1] - 1.0e-6; ++i)
+                            if (bars[b] + i * stepBeats < 19.5)
+                                expected.push_back (bars[b] + i * stepBeats);
+                    REQUIRE (ons.size() >= expected.size());
+                    double worst = 0.0;
+                    for (size_t i = 0; i < expected.size(); ++i)
+                        worst = std::max (worst, std::abs (ons[i] - expected[i]) / perSample);
+                    CHECK (worst <= 1.0);
+                    // Every bar starts with a pump: down hard within 25 ms of the bar line, and no jumps
+                    for (size_t b = 1; b + 1 < bars.size() && bars[b] < 19.0; ++b)
+                    {
+                        const auto at = level.begin() + (long) (bars[b] / perSample);
+                        CHECK (*std::min_element (at, at + 1200) < 0.45f);
+                    }
+                    float jump = 0.0f;
+                    for (size_t i = 1; i < level.size(); ++i)
+                        jump = std::max (jump, std::abs (level[i] - level[i - 1]));
+                    CHECK (jump < 0.03f);
+                    ++checked;
+                }
+    std::printf ("[tempo] bar lines: %d combinations checked\n", checked);
+}

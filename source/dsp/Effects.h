@@ -208,6 +208,7 @@ namespace dsp
         // When the beat jumps (the song starts, loops or jumps, or the rate changes) the dip
         // crossfades to its new place instead of snapping
         float lastDuck = 0.0f, duckFrom = 0.0f, duckBlend = 1.0f;
+        double lastBar = 0.0;
         bool started = false;
         Smoother gain, depth;
     };

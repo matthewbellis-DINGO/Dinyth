@@ -64,10 +64,13 @@ ceiling 0.966). The oversampler and limiter delays are reported to the host as l
 - `source/dsp/SynthParts.h`: DCO (saw/pulse/sub, one phase; 4-sample B-spline BLEP corrections,
   `polyBlep4`, falling back to the 2-sample PolyBLEP only in wild pitch sweeps; a wave turned
   all the way down isn't worked out), the 4-pole TPT ladder
-  with a soft clipper in the feedback, the Cytomic SVF (12 dB low/band/high), the analogue-style
+  with a soft clipper in the feedback (all three clippers average what they take off between
+  samples, `softClipSmooth`: aliasing went from -63 to -74 dB), the Cytomic SVF (12 dB low/band/high), the analogue-style
   ADSR (attack aims for 1.3; restarting never drops to 0), the pitch decay envelope.
 - `source/dsp/SynthEngine.cpp`: voices, note handling (Poly steals the quietest released note,
-  then the oldest; Mono retriggers; Legato slides), glide (Poly: notes within 30 ms of each
+  then the oldest one only the pedal holds, then the oldest key, never the lowest
+  (`voiceToSteal`); Mono retriggers; Legato slides; `heldKeys` is every key down, sounding or not:
+  phrases (glide, LFO delay) and Poly/Mono switches (`changeVoiceMode`) go by it, not by voices), glide (Poly: notes within 30 ms of each
   other are one chord; each glides from the nearest note of the chord before, never from its
   own chord), sustain pedal (with the arp on, the arp takes it: it keeps the keys let go of),
   bend, mod wheel, the
@@ -96,6 +99,10 @@ ceiling 0.966). The oversampler and limiter delays are reported to the host as l
   a seqlock (`changeSequence`): the audio thread hears the old sound or the new one, never a mix.
   Presets are told apart by what they are (factory index or file), not by name: a sound of yours
   can be called "Init" (`isCurrent`, `presetIsUser` in projects). Save asks before replacing.
+- Undo/redo and the edited mark live in PresetManager: a `Snapshot` (knob positions, level, which
+  preset) before every knob turn (gesture begin/end), preset load and Random. Volume is never
+  part of it. Edited = the settings differ from `loadedPositions` (saved as `presetEdited`).
+  History is per window session: opening a project clears it.
 - `source/ui/`: Theme (colours), LookAndFeel, Controls (Knob, Segmented, Power, Choice,
   Panel, HelpHover), Views (Scope, EnvelopeView, LfoView, HelpBar), PresetBrowser, Pages.
   `PluginEditor` draws everything at 1100x720 and scales it to the window. The on-screen
@@ -128,8 +135,11 @@ ceiling 0.966). The oversampler and limiter delays are reported to the host as l
   LFO and arp follow your first key). `QualityTests.cpp` ([quality]): tuning, a click score for
   ~50 note events and knob/switch moves, the fine click finder (`stepDb`: any step more than
   60 dB under the sound fails; a test proves it catches a -50 dB step), voice steals, stuck
-  notes, same sound at every sample rate and buffer size, aliasing (< -60 dB; about -63), CPU (best of 3,
+  notes, same sound at every sample rate and buffer size, aliasing (< -70 dB; about -74), CPU (best of 3,
   < 10% of a core here for the heaviest patch; a plain extra note is about 0.25%) and fading tails. `DINYTH_VERBOSE=1` prints per-preset numbers.
+- `SequenceTests.cpp` ([sequence]): bugs that need a sequence (held until silent then played again,
+  pedal plus stealing, bypass mid-note, undo, typed values), and [model]: 25 long random runs of
+  playing that check a few rules hold whatever happens.
 - `ScreenshotTests.cpp` ([editor]): pages draw, two windows, closing the window with the Save
   box open (needs a screen: CI's sanitizer job runs the tests under Xvfb; skipped without one).
 - `StateTests.cpp` also checks every setting typed as text reads back the same, and
@@ -166,7 +176,7 @@ ceiling 0.966). The oversampler and limiter delays are reported to the host as l
   exactly the same (a test compares with and without sleep).
 - MIDI longer than 3 bytes (SysEx) is dropped on the way in: reading it as a MidiMessage
   would allocate.
-- Bypass: silence; coming back, voices stop at once (the output was silent), the arp lets go and
+- Bypass: 5 ms fade, then silence; coming back, voices stop at once (the output was silent), the arp lets go and
   the effects forget their tails.
 - A free voice starts from nothing, filter envelope included (`filterEnv.kill()` in
   `Voice::start`), so a note sounds the same on a used voice as on a fresh one.
@@ -181,6 +191,8 @@ ceiling 0.966). The oversampler and limiter delays are reported to the host as l
 - Per-sample coefficients must be converted for the sample rate (the reverb damping is tuned at
   48 kHz and converted). Noise has its own random stream and is scaled by sqrt(rate) so it
   sounds the same at 44.1, 48 and 96 kHz.
+- The arp and pump count from the bar line (`TempoInfo::barStartOf`): in 7/8 the grid starts
+  again at every bar. In 4/4 that's the same as counting from the start of the song.
 - The arp re-lines its grid up when the song loops, jumps, starts or stops, and an all-notes-off
   (what a DAW sends on stop) stops it, held chord included. A note up to min(1/4 step, 30 ms)
   after a grid line starts at once; no two arp notes within 30 ms (a note just played stands in
@@ -200,7 +212,7 @@ ceiling 0.966). The oversampler and limiter delays are reported to the host as l
   full Wow (peaks near 9 ms), more with the Character macro. Coming back from a bypass empties
   the reverb tank in one go (about 50k samples at 48 kHz, well under a millisecond). While asleep the engine's free LFO and the Vintage wander stand still (nothing is
   playing, so you can't hear it; the sleep null test turns Vintage off for that reason). The
-  worst knob move in the fine click finder is the attack time cut short mid-attack (-61.6 dB,
+  worst knob move in the fine click finder is the attack time cut short mid-attack (about -61.6 dB,
   limit -60): that one is how envelopes behave.
 
 ## Loudness

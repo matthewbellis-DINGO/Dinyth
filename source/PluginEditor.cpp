@@ -18,13 +18,18 @@ MainView::MainView (PluginProcessor& p)
 {
     addAndMakeVisible (helpBar);
 
-    for (auto* b : { &previous, &next, &presetName, &save, &randomise })
+    for (auto* b : { &previous, &next, &presetName, &save, &randomise, &undo, &redo })
         addAndMakeVisible (*b);
     previous.onClick = [this] { processor.presets.previous(); };
     next.onClick = [this] { processor.presets.next(); };
     presetName.onClick = [this] { showPresetMenu(); };
     save.onClick = [this] { savePreset(); };
     randomise.onClick = [this] { processor.presets.randomise(); };
+
+    undo.onClick = [this] { processor.presets.undo(); refreshPresetBar(); };
+    redo.onClick = [this] { processor.presets.redo(); refreshPresetBar(); };
+    // Clicking a knob or the background leaves the computer keys playing notes (and Ctrl+Z working)
+    setWantsKeyboardFocus (true);
 
     // Help for the preset bar
     auto hover = [this] (juce::Component& c, juce::String text) {
@@ -34,9 +39,12 @@ MainView::MainView (PluginProcessor& p)
     };
     hover (previous, "Previous sound.");
     hover (next, "Next sound.");
-    hover (presetName, "The sound that's loaded. Click for a menu of every sound.");
+    hover (presetName, "The sound that's loaded. Click for a menu of every sound. A * means you've changed it since.");
     hover (save, "Save the sound as your own preset (it goes in the User category).");
     hover (randomise, "Make a brand-new random sound. Keep pressing until you find one you like, then Save it!");
+
+    hover (undo, "Undo the last change: a knob, a preset or Random (Ctrl+Z).");
+    hover (redo, "Put back what you just undid (Ctrl+Y).");
 
     volume = std::make_unique<Knob> (context, Params::ID::masterVolume, Knob::Size::small);
     addAndMakeVisible (*volume);
@@ -73,7 +81,7 @@ MainView::MainView (PluginProcessor& p)
     addAndMakeVisible (keyboard);
     hover (keyboard, "The keyboard lights up with what you play. You can click it, or play it on your computer keys (A, W, S, E, D...).");
 
-    presetName.setButtonText (processor.presets.getCurrentName());
+    refreshPresetBar();
     showPage (0);
     startTimerHz (30); // the keys light up with the host's notes
 }
@@ -97,9 +105,31 @@ void MainView::showPage (int index)
 void MainView::timerCallback()
 {
     processor.updateKeyboardDisplay(); // light up the keys the host is playing
-    const auto name = processor.presets.getCurrentName();
+    refreshPresetBar();
+}
+
+void MainView::refreshPresetBar()
+{
+    const auto name = processor.presets.getCurrentName() + (processor.presets.isEdited() ? " *" : "");
     if (presetName.getButtonText() != name)
         presetName.setButtonText (name);
+    undo.setEnabled (processor.presets.canUndo());
+    redo.setEnabled (processor.presets.canRedo());
+    for (auto* b : { &undo, &redo })
+        b->setAlpha (b->isEnabled() ? 1.0f : 0.4f);
+}
+
+bool MainView::keyPressed (const juce::KeyPress& key)
+{
+    const auto ctrl = juce::ModifierKeys::commandModifier;
+    if (key == juce::KeyPress ('z', ctrl, 0))
+        processor.presets.undo();
+    else if (key == juce::KeyPress ('y', ctrl, 0) || key == juce::KeyPress ('z', ctrl | juce::ModifierKeys::shiftModifier, 0))
+        processor.presets.redo();
+    else
+        return false;
+    refreshPresetBar();
+    return true;
 }
 
 void MainView::showPresetMenu()
@@ -226,7 +256,9 @@ void MainView::resized()
     presetName.setBounds (378, 26, 300, 32);
     next.setBounds (682, 26, 34, 32);
     save.setBounds (730, 26, 80, 32);
-    randomise.setBounds (816, 26, 100, 32);
+    randomise.setBounds (816, 26, 92, 32);
+    undo.setBounds (914, 26, 50, 32);
+    redo.setBounds (968, 26, 50, 32);
     volume->setTopLeftPosition (1020, 6);
 
     // Tabs

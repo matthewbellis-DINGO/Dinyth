@@ -223,7 +223,7 @@ void HelpBar::paint (juce::Graphics& g)
 
     const auto shown = text.isNotEmpty() ? text
                                          : juce::String ("Hover over any control to see what it does.  Drag knobs up and down.  "
-                                                         "Double-click a knob to reset it.");
+                                                         "Double-click a knob to reset it.  Click its name to type a value.");
     g.setColour (text.isNotEmpty() ? Theme::text : Theme::dimText);
     g.setFont (Theme::font (14.0f, text.isNotEmpty()));
     g.drawFittedText (shown, getLocalBounds().reduced (16, 2), juce::Justification::centredLeft, 1, 0.8f);
