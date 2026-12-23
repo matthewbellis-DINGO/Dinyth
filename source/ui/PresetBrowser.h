@@ -13,6 +13,9 @@ public:
     void resized() override;
     void paint (juce::Graphics&) override;
 
+    // Loads a sound, or says why it can't (a damaged file)
+    static bool loadOrSay (PresetManager& presets, const PresetManager::Entry& entry, juce::Component* near);
+
 private:
     struct CategoryModel : juce::ListBoxModel
     {

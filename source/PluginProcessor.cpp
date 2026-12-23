@@ -281,6 +281,24 @@ float PluginProcessor::measureWith (PluginProcessor& meter, const PresetManager:
     }
     level = best;
 
+    // The same sound comes out a little different each time (its waves start at random points),
+    // by over 2 dB for some. So play the settled sound a few more times, aim their average at the
+    // target, and keep the loudest of them close to it as well.
+    startLevel = PresetManager::safeLevel (level);
+    meter.presets.applyForMeasuring (values, startLevel);
+    float average = 0.0f, loudestPlay = -200.0f, quietestPlay = 200.0f;
+    constexpr int plays = 6;
+    for (int i = 0; i < plays && ! giveUp(); ++i)
+    {
+        const auto now = (float) LevelMeter::loudestDb (play (LevelMeter::phrase(), 4.0), rate);
+        average += now / (float) plays;
+        loudestPlay = std::max (loudestPlay, now);
+        quietestPlay = std::min (quietestPlay, now);
+    }
+    const auto target = (float) LevelMeter::targetDb;
+    level = startLevel - std::max (average - target, loudestPlay - (target + 1.2f));
+    const auto uneven = loudestPlay - quietestPlay > 2.5f;
+
     // ...but never so loud that a full 8-note chord at full velocity needs the limiter. Each
     // note starts somewhere new in its wave, and how they line up changes the chord's peak, so
     // the chord is played three times (each time starting differently) and the loudest counts.
@@ -306,7 +324,8 @@ float PluginProcessor::measureWith (PluginProcessor& meter, const PresetManager:
     }
     level = juce::jlimit (-30.0f, 24.0f, level);
     tooQuietBy = wanted - level;
-    if (std::abs (bestMiss) > 1.0f) // (it won't settle: driven so hard that the level hardly matters)
+    if (uneven || std::abs (bestMiss) > 1.0f) // (it won't settle: driven so hard that the level hardly matters; or it's a
+                                             // different loudness every time)
         tooQuietBy = std::max (tooQuietBy, 10.0f);
     return level;
 }

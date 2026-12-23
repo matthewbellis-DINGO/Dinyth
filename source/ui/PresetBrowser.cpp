@@ -130,15 +130,21 @@ void PresetBrowser::PresetModel::listBoxItemClicked (int row, const juce::MouseE
 {
     if (row < 0 || row >= (int) owner.shown.size())
         return;
-    const auto& entry = owner.shown[(size_t) row];
-    if (! owner.presets.loadEntry (entry))
-        juce::AlertWindow::showAsync (juce::MessageBoxOptions()
-                                          .withIconType (juce::MessageBoxIconType::WarningIcon)
-                                          .withTitle ("Can't open that sound")
-                                          .withMessage ("The file for \"" + entry.name + "\" is damaged or missing.")
-                                          .withButton ("OK", 0)
-                                          .withAssociatedComponent (&owner),
-                                      nullptr);
+    loadOrSay (owner.presets, owner.shown[(size_t) row], &owner);
     owner.lastVersion = owner.presets.getCurrentVersion();
     owner.list.repaint();
+}
+
+bool PresetBrowser::loadOrSay (PresetManager& presets, const PresetManager::Entry& entry, juce::Component* near)
+{
+    if (presets.loadEntry (entry))
+        return true;
+    juce::AlertWindow::showAsync (juce::MessageBoxOptions()
+                                      .withIconType (juce::MessageBoxIconType::WarningIcon)
+                                      .withTitle ("Can't open that sound")
+                                      .withMessage ("The file for \"" + entry.name + "\" is damaged or missing.")
+                                      .withButton ("OK", 0)
+                                      .withAssociatedComponent (near),
+                                  nullptr);
+    return false;
 }

@@ -1,4 +1,5 @@
 #include "PluginEditor.h"
+#include "ui/PresetBrowser.h"
 
 namespace
 {
@@ -8,6 +9,13 @@ namespace
     constexpr int keyboardTop = 606, keyboardHeight = 80;
     constexpr int helpTop = 692;
     const juce::StringArray pageNames { "PLAY", "SOUND", "MOVE", "FX", "ARP" };
+}
+
+// The version and the commit it was built from, so you can tell which build you're playing
+juce::String MainView::versionText()
+{
+    const juce::String build (BUILD_ID);
+    return juce::String ("psychedelic synth  v") + VERSION + (build.isEmpty() ? juce::String() : "  " + build);
 }
 
 //==============================================================================
@@ -160,7 +168,7 @@ void MainView::showPresetMenu()
             PresetManager::userFolder().startAsProcess();
         }
         else if (result >= 100 && result - 100 < (int) all.size())
-            processor.presets.loadEntry (all[(size_t) (result - 100)]);
+            PresetBrowser::loadOrSay (processor.presets, all[(size_t) (result - 100)], this);
     });
 }
 
@@ -256,7 +264,7 @@ void MainView::paint (juce::Graphics& g)
     g.drawText ("DINYTH", juce::Rectangle<float> (100.0f, 12.0f, 220.0f, 46.0f), juce::Justification::centredLeft);
     g.setColour (Theme::dimText);
     g.setFont (Theme::font (12.0f, true));
-    g.drawText (juce::String ("psychedelic synth  v") + VERSION, juce::Rectangle<float> (102.0f, 54.0f, 220.0f, 16.0f),
+    g.drawText (versionText(), juce::Rectangle<float> (102.0f, 54.0f, 220.0f, 16.0f),
                 juce::Justification::centredLeft);
 
     // Thin sunset line under the tabs

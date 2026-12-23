@@ -280,10 +280,18 @@ TEST_CASE ("Random sounds come out about as loud as the factory sounds", "[level
         slowest = std::max (slowest, juce::Time::getMillisecondCounterHiRes() - started);
         plugin.finishMeasuringForTests(); // ...and arrives when it's done
         const auto name = plugin.presets.getCurrentName();
-        auto r = render::play (plugin, render::phrase(), 6.0);
-        const auto loudness = loudest300ms (r.audio, render::sampleRate);
-        lowest = std::min (lowest, loudness);
-        highest = std::max (highest, loudness);
+        // Five plays: a sound varies from play to play (its waves start at random points), so one
+        // lucky play proves nothing. Every one of them has to be in range.
+        double loudness = 0.0, quietest = 200.0, loudest = -200.0;
+        for (int play = 0; play < 5; ++play)
+        {
+            const auto now = loudest300ms (render::play (plugin, render::phrase(), 4.0).audio, render::sampleRate);
+            loudness += now / 5.0;
+            quietest = std::min (quietest, now);
+            loudest = std::max (loudest, now);
+        }
+        lowest = std::min (lowest, quietest);
+        highest = std::max (highest, loudest);
         // An 8-note chord at full velocity: never limited. So a sound with big peaks can sit a
         // little below the target (how much changes from chord to chord: it depends on how the
         // notes' waves line up). Never louder than the target, never far below it.
@@ -296,9 +304,9 @@ TEST_CASE ("Random sounds come out about as loud as the factory sounds", "[level
         const auto chordPeak = peakDb (c.audio);
         INFO (name << ": " << loudness << " dB; its 8-note chord peaks at " << chordPeak << " dB, limited by " << squash << " dB");
         CHECK (squash < 0.5f);
-        // (the same sound varies by a dB or so from play to play: its waves start at random points)
-        CHECK (loudness < targetLoudness + 2.5);
-        CHECK (loudness > targetLoudness - 6.0);
+        CHECK (loudest < targetLoudness + 2.5);
+        CHECK (quietest > targetLoudness - 6.0);
+        CHECK (loudness < targetLoudness + 1.0);
         nearTarget += std::abs (loudness - targetLoudness) <= 1.5 ? 1 : 0;
     }
     CHECK (nearTarget >= 18); // most of them right at it
@@ -366,4 +374,51 @@ TEST_CASE ("No two presets are near-copies of each other", "[levels][presets]")
         std::printf ("[levels] most alike: %.2f dB apart, %s\n", (double) pairs[(size_t) i].distance, pairs[(size_t) i].names.toRawUTF8());
     INFO (pairs.front().names);
     CHECK (pairs.front().distance > 2.4f);
+}
+
+TEST_CASE ("The four big knobs are safe on every preset", "[levels][presets]")
+{
+    // Turned all the way, a macro changes the sound but never blasts it, loses it, or leans on
+    // the limiter. (How far each may move the loudness, in dB: a cymbal is nearly all treble, so
+    // Tone up and Character thin it out more than anything else.)
+    struct Turn { const char* id; float value, down, up; };
+    const Turn turns[] = { { Params::ID::macroTone, -1.0f, -20.0f, 4.0f }, { Params::ID::macroTone, 1.0f, -11.5f, 7.0f }, { Params::ID::macroMotion, 1.0f, -4.0f, 4.0f },
+                           { Params::ID::macroSpace, 1.0f, -3.0f, 6.0f }, { Params::ID::macroCharacter, 1.0f, -8.0f, 3.5f } };
+    for (int i = 0; i < (int) factoryPresets().size(); ++i)
+    {
+        PluginProcessor plain;
+        plain.presets.loadFactory (i);
+        const auto before = loudest300ms (render::play (plain, render::phrase(), 4.0).audio, render::sampleRate);
+        for (auto& turn : turns)
+        {
+            PluginProcessor plugin;
+            plugin.presets.loadFactory (i);
+            render::setParam (plugin, turn.id, turn.value);
+            const auto after = loudest300ms (render::play (plugin, render::phrase(), 4.0).audio, render::sampleRate);
+            const auto change = after - before;
+            const auto limited = plugin.takeLimiterReductionDb();
+            INFO (factoryPresets()[(size_t) i].name << ", " << turn.id << " " << turn.value << ": " << change << " dB, limited by " << limited << " dB");
+            CHECK (change > turn.down);
+            CHECK (change < turn.up);
+            CHECK (limited < 1.0f);
+        }
+    }
+}
+
+TEST_CASE ("Every preset that isn't an organ answers to how hard you play", "[levels][presets]")
+{
+    for (int i = 0; i < (int) factoryPresets().size(); ++i)
+    {
+        const auto& preset = factoryPresets()[(size_t) i];
+        if (preset.name.contains ("Organ"))
+            continue; // a real one doesn't either
+        auto at = [&] (float velocity) {
+            PluginProcessor plugin;
+            plugin.presets.loadFactory (i);
+            return loudest300ms (render::play (plugin, { { 0.0, 1.5, 60, velocity } }, 2.0).audio, render::sampleRate);
+        };
+        const auto change = at (1.0f) - at (0.25f);
+        INFO (preset.name << ": " << change << " dB from soft to hard");
+        CHECK (change > 1.8);
+    }
 }

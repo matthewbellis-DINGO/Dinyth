@@ -96,12 +96,12 @@ const std::vector<FactoryPreset>& factoryPresets()
             { chorusMode, 1.0f }, { reverbOn, 1.0f }, { reverbMix, 0.22f } }, -3.5f },
 
         // A lead shoved through a fuzz pedal, then echoes
-        { "Fuzz Lead", "Tame", { { filterMode, 2.0f }, { voiceMode, 2.0f }, { glide, 0.3f }, { sawLevel, 1.0f }, { pulseLevel, 0.3f },
-            { cutoff, 1300.0f }, { resonance, 0.3f }, { filterEnv, 0.15f }, { filterDrive, 0.8f }, { driveOn, 1.0f },
-            { driveAmount, 0.6f }, { driveTone, 0.3f }, { hpfCutoff, 0.3f }, { lfoShape, 1.0f }, { lfoRate, 5.0f },
+        { "Fuzz Lead", "Tame", { { filterVel, 0.5f }, { ampVel, 0.8f }, { filterMode, 0.0f }, { voiceMode, 2.0f }, { glide, 0.3f }, { sawLevel, 1.0f }, { pulseLevel, 0.3f },
+            { cutoff, 1500.0f }, { resonance, 0.35f }, { filterEnv, 0.15f }, { filterDrive, 0.5f }, { driveOn, 1.0f },
+            { driveAmount, 0.45f }, { driveTone, 0.4f }, { hpfCutoff, 0.3f }, { lfoShape, 1.0f }, { lfoRate, 5.0f },
             { lfoPitch, 0.07f }, { lfoDelay, 0.5f }, { tapeOn, 1.0f }, { tapeWow, 0.2f }, { tapeAge, 0.3f },
             { delayOn, 1.0f }, { delayTime, 5.0f }, { delayMix, 0.15f }, { delayFeedback, 0.4f }, { reverbOn, 1.0f },
-            { reverbMix, 0.13f } }, 5.6f },
+            { reverbMix, 0.13f } }, 1.7f },
 
         // An organ drowning in a deep, slow phaser
         { "Phaser Organ", "Tame", { { sawLevel, 0.3f }, { pulseLevel, 1.0f }, { subLevel, 0.6f }, { cutoff, 3000.0f },
@@ -249,10 +249,10 @@ const std::vector<FactoryPreset>& factoryPresets()
             { reverbMix, 0.36f } }, -8.1f },
 
         // A very dark, soft pad for underneath everything
-        { "Velvet Fog", "Pads", { { subLevel, 0.5f }, { uniVoices, 3.0f }, { uniDetune, 0.22f }, { cutoff, 280.0f },
+        { "Velvet Fog", "Pads", { { subLevel, 0.5f }, { uniVoices, 3.0f }, { uniDetune, 0.22f }, { cutoff, 560.0f },
             { resonance, 0.08f }, { filterEnv, 0.08f }, { fAttack, 2.0f }, { aAttack, 1.4f }, { aRelease, 2.6f },
             { vintage, 0.6f }, { tapeOn, 1.0f }, { tapeWow, 0.3f }, { tapeAge, 0.6f }, { reverbOn, 1.0f },
-            { reverbSize, 0.8f }, { reverbTone, 0.3f }, { reverbMix, 0.35f } }, -5.1f },
+            { reverbSize, 0.8f }, { reverbTone, 0.3f }, { reverbMix, 0.35f } }, -7.4f },
 
         // A pad chopped into 1/8ths, in time with the song
         { "Marching Pad", "Pads", { { pulseLevel, 0.5f }, { uniVoices, 1.0f }, { uniDetune, 0.3f }, { cutoff, 2400.0f },
@@ -347,11 +347,11 @@ const std::vector<FactoryPreset>& factoryPresets()
             { reverbMix, 0.15f } }, -2.5f },
 
         // A pure, lonely whistle
-        { "Whistler", "Leads", { { voiceMode, 2.0f }, { glide, 0.35f }, { sawLevel, 0.0f }, { pulseLevel, 0.8f },
-            { oscOctave, 3.0f }, { cutoff, 260.0f }, { resonance, 0.55f }, { filterEnv, 0.0f }, { keyTrack, 1.0f },
-            { noiseLevel, 0.05f }, { aAttack, 0.05f }, { aRelease, 0.3f }, { lfoShape, 1.0f }, { lfoRate, 5.8f },
-            { lfoPitch, 0.09f }, { lfoDelay, 0.3f }, { delayOn, 1.0f }, { delayTime, 2.0f }, { delayMix, 0.25f },
-            { reverbOn, 1.0f }, { reverbSize, 0.85f }, { reverbMix, 0.24f } }, 18.1f },
+        { "Whistler", "Leads", { { filterMode, 1.0f }, { voiceMode, 2.0f }, { glide, 0.35f }, { sawLevel, 0.0f }, { pulseLevel, 0.8f },
+            { oscOctave, 3.0f }, { cutoff, 1350.0f }, { resonance, 0.15f }, { filterEnv, 0.0f }, { keyTrack, 1.0f },
+            { noiseLevel, 0.02f }, { aAttack, 0.05f }, { aRelease, 0.25f }, { lfoShape, 1.0f }, { lfoRate, 5.8f },
+            { lfoPitch, 0.09f }, { lfoDelay, 0.3f }, { delayOn, 1.0f }, { delayTime, 2.0f }, { delayMix, 0.17f },
+            { reverbOn, 1.0f }, { reverbSize, 0.85f }, { reverbMix, 0.2f } }, -6.7f },
 
         // Four wide saws with a slow pump
         { "Stadium Saw", "Leads", { { uniVoices, 3.0f }, { uniDetune, 0.75f }, { uniWidth, 1.0f }, { subLevel, 0.3f },
@@ -400,10 +400,10 @@ const std::vector<FactoryPreset>& factoryPresets()
             { vintage, 0.3f } }, -5.9f },
 
         // A thick, torn-speaker bass
-        { "Fuzz Bass", "Bass", { { voiceMode, 2.0f }, { glide, 0.18f }, { oscOctave, 1.0f }, { sawLevel, 1.0f },
+        { "Fuzz Bass", "Bass", { { filterVel, 0.5f }, { ampVel, 0.9f }, { voiceMode, 2.0f }, { glide, 0.18f }, { oscOctave, 1.0f }, { sawLevel, 1.0f },
             { pulseLevel, 0.5f }, { subLevel, 0.4f }, { cutoff, 700.0f }, { resonance, 0.2f }, { filterEnv, 0.25f },
-            { fDecay, 0.3f }, { fSustain, 0.4f }, { aRelease, 0.08f }, { filterDrive, 0.9f }, { driveOn, 1.0f },
-            { driveAmount, 0.6f }, { driveTone, 0.2f } }, -2.8f },
+            { fDecay, 0.3f }, { fSustain, 0.4f }, { aRelease, 0.08f }, { filterDrive, 0.6f }, { driveOn, 1.0f },
+            { driveAmount, 0.5f }, { driveTone, 0.2f } }, -5.7f },
 
         // Nearly all sub, with a dark echo
         { "Deep Dub", "Bass", { { voiceMode, 2.0f }, { glide, 0.25f }, { oscOctave, 1.0f }, { sawLevel, 0.0f },

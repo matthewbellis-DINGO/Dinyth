@@ -24,6 +24,7 @@ private:
     void showPresetMenu();
     void refreshPresetBar();
     void savePreset();
+    static juce::String versionText();
     void saveOrSay (const juce::String& name);
 
     PluginProcessor& processor;

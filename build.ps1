@@ -1,18 +1,18 @@
 # Builds the plugin on Windows using Visual Studio's own copy of CMake.
 # The plugin's names come from CMakeLists.txt (set by new-plugin.ps1).
 #
-#   .\build.cmd            Debug build (faster to compile, fine for testing)
-#   .\build.cmd -Release   Release build
+#   .\build.cmd            Release build: what you want for playing (same as -Release)
+#   .\build.cmd -Debug     Debug build: quicker to compile, but Dinyth then uses many times
+#                          the CPU. Only for hunting bugs
 #   .\build.cmd -Clean     delete the Builds folder first, then build
 #   .\build.cmd -Test      build and run the test suite (Waveform can stay open)
-#   .\build.cmd -Release -Test   the same, in Release like the cloud build
 #
 # Local builds copy the .vst3 into ..\VST3 (D:\Plugin\VST3).
 # Quit Waveform before rebuilding, or the copy can fail (the plugin file is in use).
-param([switch]$Release, [switch]$Clean, [switch]$Test)
+param([switch]$Release, [switch]$Debug, [switch]$Clean, [switch]$Test)
 
 $ErrorActionPreference = "Stop"
-$config   = if ($Release) { "Release" } else { "Debug" }
+$config   = if ($Debug) { "Debug" } else { "Release" }
 $root     = $PSScriptRoot
 $buildDir = Join-Path $root "Builds"
 

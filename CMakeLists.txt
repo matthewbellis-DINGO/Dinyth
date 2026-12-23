@@ -160,6 +160,23 @@ target_compile_definitions(SharedCode
     PRODUCT_NAME_WITHOUT_VERSION="${PRODUCT_NAME}"
 )
 
+# Which build this is: the commit it was made from, shown next to the version (a + means it was
+# built with changes that weren't committed yet)
+set(BUILD_ID "")
+execute_process(COMMAND git rev-parse --short=7 HEAD WORKING_DIRECTORY "${CMAKE_CURRENT_SOURCE_DIR}"
+    OUTPUT_VARIABLE BUILD_ID OUTPUT_STRIP_TRAILING_WHITESPACE ERROR_QUIET)
+if (BUILD_ID)
+    execute_process(COMMAND git --no-optional-locks status --porcelain --untracked-files=no WORKING_DIRECTORY "${CMAKE_CURRENT_SOURCE_DIR}"
+        OUTPUT_VARIABLE BUILD_CHANGES OUTPUT_STRIP_TRAILING_WHITESPACE ERROR_QUIET)
+    if (BUILD_CHANGES)
+        string(APPEND BUILD_ID "+")
+    endif ()
+endif ()
+if (EXISTS "${CMAKE_CURRENT_SOURCE_DIR}/.git/logs/HEAD") # a new commit: configure again
+    set_property(DIRECTORY APPEND PROPERTY CMAKE_CONFIGURE_DEPENDS "${CMAKE_CURRENT_SOURCE_DIR}/.git/logs/HEAD")
+endif ()
+set_source_files_properties("${CMAKE_CURRENT_SOURCE_DIR}/source/PluginEditor.cpp" PROPERTIES COMPILE_DEFINITIONS "BUILD_ID=\"${BUILD_ID}\"")
+
 # Link to any other modules you added (with juce_add_module) here!
 # Usually JUCE modules must have PRIVATE visibility
 # See https://github.com/juce-framework/JUCE/blob/master/docs/CMake%20API.md#juce_add_module

@@ -12,6 +12,9 @@ will come back with changes. He'd rather have fewer features done well; ideas go
 - One step at a time; check with him before moving on. Short messages, short sentences.
 - Claude writes the code in `D:\Plugin\Dinyth`, compile-checks what it can, runs what tests
   it can, and writes the commit message to `Builds\commit-msg.txt` (Builds is gitignored).
+- The version comes from `VERSION`: raise it with every batch of changes he'll install. The window
+  shows it with the commit it was built from (`BUILD_ID`; a + means uncommitted changes).
+- `build.cmd` makes a Release build. Never have him play a Debug one: many times the CPU.
 - Matthew quits Waveform, runs `.\build.cmd`, tests it in Waveform, then runs
   `git add -A`, `git commit -F Builds\commit-msg.txt`, `git push`.
 - Claude checks the GitHub Actions run every 2 minutes after a push (unauthenticated API:
@@ -91,7 +94,8 @@ ceiling 0.966). The oversampler and limiter delays are reported to the host as l
   `LevelMeter::phrase()` at 48 kHz for the loudness, and an 8-note full-velocity chord three
   times (the notes' start points move its peak) for the headroom: the chord may peak at
   `LevelMeter::chordPeakDb` (-1.5 dB) at most; its 20 Hz timer applies the result): Random
-  arrives when it's measured (under a second; one that would be over 4 dB too quiet is rolled
+  arrives when it's measured (a second or two; the settled sound is played 6 more times, because it
+  varies from play to play; one that would be too quiet, too loud or too uneven is rolled
   again, up to 4 times), and is dropped if a preset or project was
   loaded since the press. Only loading a preset or Random sets the level: switching Voice mode
   or the arp never does (round 6 re-measured on those, which undid your own edits by up to
@@ -128,7 +132,8 @@ ceiling 0.966). The oversampler and limiter delays are reported to the host as l
   a voice never sticks; the on-screen keyboard both ways; and a chaos run.
 - `LevelTests.cpp` ([levels]): every preset within 1 dB of the loudness target and never
   limited on the test phrase; an 8-note full-velocity chord limited by < 0.5 dB; Volume never
-  moved by presets; no two presets near-copies; reported latency = measured; tail length covers the ringing.
+  moved by presets; no two presets near-copies; the four macros turned all the way on every preset; every preset but
+  the organs answers to velocity; reported latency = measured; tail length covers the ringing.
   `[reference]` compares every preset with `tests/reference/presets.csv` (loudness, peak,
   brightness, limiting); `DINYTH_UPDATE_REFERENCE=1` rewrites it, only in a commit that says
   REFERENCE CHANGE.

@@ -15,8 +15,8 @@ Made from Matthew's PluginTemplate (JUCE, CMake, pamplejuce).
 
 | Command | What it does |
 | --- | --- |
-| `.\build.cmd` | Debug build, copied to `D:\Plugin\VST3` (quit Waveform first) |
-| `.\build.cmd -Release` | Release build |
+| `.\build.cmd` | Release build, copied to `D:\Plugin\VST3` (quit Waveform first) |
+| `.\build.cmd -Debug` | Debug build: only for hunting bugs, it uses many times the CPU |
 | `.\build.cmd -Test` | Builds and runs the tests (Waveform can stay open) |
 | `.\build.cmd -Clean` | Deletes the Builds folder first |
 | `git tag v1.0.0` then `git push origin v1.0.0` | Makes a GitHub release with the installer |
