@@ -94,7 +94,9 @@ ceiling 0.966). The oversampler and limiter delays are reported to the host as l
   `LevelMeter::phrase()` at 48 kHz for the loudness, and an 8-note full-velocity chord three
   times (the notes' start points move its peak) for the headroom: the chord may peak at
   `LevelMeter::chordPeakDb` (-1.5 dB) at most; its 20 Hz timer applies the result): Random
-  arrives when it's measured (a second or two; the settled sound is played 6 more times, because it
+  arrives when it's measured (a second or two; the button says "Making..."), a press while one is on
+  its way waits for that one, and after the first press 3 are kept ready so the next arrive at once
+  (`applyMeasurements`; `makeRandom` only makes one up; the settled sound is played 6 more times, because it
   varies from play to play; one that would be too quiet, too loud or too uneven is rolled
   again, up to 4 times), and is dropped if a preset or project was
   loaded since the press. Only loading a preset or Random sets the level: switching Voice mode
@@ -142,7 +144,8 @@ ceiling 0.966). The oversampler and limiter delays are reported to the host as l
   LFO and arp follow your first key). `QualityTests.cpp` ([quality]): tuning, a click score for
   ~50 note events and knob/switch moves, the fine click finder (`stepDb`: any step more than
   60 dB under the sound fails; a test proves it catches a -50 dB step), voice steals, stuck
-  notes, same sound at every sample rate and buffer size, aliasing (a grid of drive, resonance and pitch: about -75 dB plain, -60 at full drive and 70% resonance), CPU (best of 3,
+  notes, preset-to-preset clicks (under 1.5; Poly to Mono or back strikes the notes again, so 2.0 or more
+  is fine only if old plus new notes explain it), same sound at every sample rate and buffer size, aliasing (a grid of drive, resonance and pitch: about -75 dB plain, -60 at full drive and 70% resonance), CPU (best of 3,
   < 10% of a core here for the heaviest patch; a plain extra note is about 0.25 to 0.35%) and fading tails. `DINYTH_VERBOSE=1` prints per-preset numbers.
 - `SequenceTests.cpp` ([sequence]): bugs that need a sequence (held until silent then played again,
   pedal plus stealing, bypass mid-note, undo, typed values), and [model]: random playing against
@@ -190,6 +193,12 @@ ceiling 0.966). The oversampler and limiter delays are reported to the host as l
 - What's random and follows the song (Random arp, synced Random LFO) is worked out from the song
   position, so an export matches what you heard.
 - Tempo and song position are checked on the way in, like the settings.
+- The block's bar number is where the block *started*: work a cycle out from the whole position
+  (`barCount * beatsPerBar + ppq - barStartPpq`), never from the bar number alone. A cycle that ends
+  exactly on a sample is nudged by 1e-9 so rounding can't decide.
+- HPF Off is a 5 Hz filter (it glides to the 20 Hz where the knob starts), so sub bass is left alone.
+- The reported tail uses the last tempo the host gave (60 BPM until then) and each effect's Mix. A
+  song that slows down a lot after the host asked could ring past it.
 - Bypass: 5 ms fade, then silence; coming back, voices stop at once (the output was silent), the arp lets go and
   the effects forget their tails.
 - A free voice starts from nothing, filter envelope included (`filterEnv.kill()` in

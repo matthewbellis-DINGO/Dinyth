@@ -656,7 +656,8 @@ namespace dsp
             if (std::abs (hpfKnob.value - tunedHpf) > 1.0e-6f)
             {
                 tunedHpf = hpfKnob.value;
-                const auto hpfHz = Params::hpfHz (tunedHpf);
+                // Off is 5 Hz, far below any note, and glides to and from the 20 Hz where the knob starts
+                const auto hpfHz = Params::hpfIsOff (tunedHpf) ? 5.0f + 3000.0f * tunedHpf : Params::hpfHz (tunedHpf);
                 for (auto& h : hpf)
                     h.setCutoff (hpfHz, osRate);
             }
@@ -910,11 +911,16 @@ namespace dsp
                 const auto seconds = ((double) blockStartSample * osFactor + osPosition) / osRate;
                 const auto ppq = tempo.ppqAt (seconds * sampleRate, tempo.bpm / 60.0 / sampleRate);
                 // Bar cycles count from the bar number; note values from the song's start
-                // (our own clock's bars simply start at beat 0)
-                const auto position = bars > 0 && tempo.isPlaying ? (double) (tempo.barCount % bars) * tempo.beatsPerBar + (ppq - tempo.barStartPpq) : ppq;
+                // (our own clock's bars simply start at beat 0). The bar number is the one the block
+                // started in, so the cycle has to come from the whole position: a bar line can fall
+                // anywhere inside the block.
+                const auto position = bars > 0 && tempo.isPlaying ? (double) tempo.barCount * tempo.beatsPerBar + (ppq - tempo.barStartPpq) : ppq;
+                // (a hair ahead, so a cycle that ends exactly on a sample always turns over at that sample:
+                // rounding, and with it the buffer size, never decides)
+                const auto cycles = position / cycleBeats + 1.0e-9;
                 // (which cycle of the song this is, for the random shapes; before bar 1 they run free)
-                const auto wholeCycles = tempo.isPlaying ? (bars > 0 ? (long long) tempo.barCount / bars : (long long) std::floor (position / cycleBeats)) : -1LL;
-                if (lfo.setPhase (std::fmod (position / cycleBeats, 1.0), wholeCycles))
+                const auto wholeCycles = tempo.isPlaying ? (long long) std::floor (cycles) : -1LL;
+                if (lfo.setPhase (cycles, wholeCycles))
                     startBlend (divisionChanged ? 0.08f : 0.008f); // the song looped, jumped or started, or a new division
             }
         }

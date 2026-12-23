@@ -59,11 +59,12 @@ public:
     void previous();
 
     // Makes a brand-new random sound that still makes musical sense. The plugin measures it in
-    // the background (requestRandom) and it arrives a moment later through applyMeasured, at
-    // the same loudness as the factory sounds. Without requestRandom it arrives at once.
+    // the background (requestRandom, makeRandom) and it arrives through applyMeasured, at the
+    // same loudness as the factory sounds. Without requestRandom it arrives at once, unmeasured.
     void randomise();
     using Values = std::vector<std::pair<juce::String, float>>;
-    std::function<void (const Values&, const juce::String& name)> requestRandom;
+    std::function<void()> requestRandom;
+    std::pair<Values, juce::String> makeRandom(); // only makes one up: changes nothing
     void applyMeasured (const Values& values, float newLevelDb, const juce::String& name);
     // For measuring: sets a whole sound at once, as a preset load does
     void applyForMeasuring (const Values& values, float newLevelDb) { applyAll (values, newLevelDb); }

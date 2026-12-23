@@ -73,9 +73,14 @@ public:
     // The most the safety limiter had to turn the sound down since the last call (dB)
     float takeLimiterReductionDb() { return limiterReductionDb.exchange (0.0f); }
 
+    // Random was pressed and its sound is still being made
+    bool isMakingRandom() const { return randomWanted; }
+
     // Waits until a Random sound being measured in the background has arrived (tests only: the
     // plugin picks it up on the screen's timer)
     void finishMeasuringForTests();
+    void collectRandomForTests() { applyMeasurements(); } // what the timer does
+    int randomSoundsReadyForTests() const;
 
     // Fills `p` from the settings (public so the tests can use it)
     void readParams (EngineParams& p) const;
@@ -96,8 +101,9 @@ private:
     // still is (dB), if big chords leave no room to turn it up; 10 if it won't settle
     static float measureWith (PluginProcessor& meter, const PresetManager::Values& values, float& tooQuietBy,
                               const std::function<bool()>& giveUp);
-    int randomTry = 0; // a Random sound that would come out too quiet is thrown away for another
-    void applyMeasurements(); // on the screen's thread
+    void applyMeasurements(); // on the screen's thread: hands over a Random sound, keeps a few ready
+    bool randomWanted = false; // pressed, and not here yet
+    int randomWantedOver = 0;  // which sound was loaded when it was pressed
 
     struct KeyEvent
     {
@@ -199,6 +205,7 @@ private:
     std::atomic<int> activeVoices { 0 };
     std::atomic<float> lfoFade { 1.0f }, limiterReductionDb { 0.0f };
     double internalPpq = 0.0;
+    std::atomic<double> songBpm { 60.0 }; // the last tempo the host gave (for the tail)
 
     std::atomic<int> editorWidth { 1100 }, editorHeight { 720 };
 

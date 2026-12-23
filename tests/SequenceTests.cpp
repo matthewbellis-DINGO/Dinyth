@@ -1005,3 +1005,101 @@ TEST_CASE ("The pedal doesn't stay down after All Notes Off", "[sequence]")
         CHECK (rig.plugin.getActiveVoices() == 0);
     }
 }
+
+TEST_CASE ("The synced LFO sounds the same at every buffer size, every shape and every length", "[sequence][tempo]")
+{
+    // A bar line (or the end of a 2 or 4 bar cycle) can fall anywhere inside a block. The LFO must
+    // turn over there and nowhere else, whatever the buffer size. Tried in 4/4 and 7/8.
+    struct Head : juce::AudioPlayHead
+    {
+        double ppq = 0.0;
+        int numerator = 4, denominator = 4;
+        juce::Optional<PositionInfo> getPosition() const override
+        {
+            const auto bar = numerator * 4.0 / denominator;
+            PositionInfo p;
+            p.setBpm (240.0);
+            p.setPpqPosition (ppq);
+            p.setPpqPositionOfLastBarStart (std::floor (ppq / bar) * bar);
+            p.setTimeSignature (juce::AudioPlayHead::TimeSignature { numerator, denominator });
+            p.setIsPlaying (true);
+            return p;
+        }
+    };
+    auto play = [] (int blockSize, int division, int shape, bool sevenEight) {
+        PluginProcessor plugin;
+        for (auto [id, v] : std::vector<std::pair<const char*, float>> {
+                 { Params::ID::voiceMode, 1.0f }, { Params::ID::vintage, 0.0f }, { Params::ID::lfoSync, 1.0f },
+                 { Params::ID::lfoDivision, (float) division }, { Params::ID::lfoShape, (float) shape },
+                 { Params::ID::lfoFilter, 0.6f }, { Params::ID::cutoff, 800.0f }, { Params::ID::aSustain, 1.0f } })
+            render::setParam (plugin, id, v);
+        Head head;
+        if (sevenEight)
+            head.numerator = 7, head.denominator = 8;
+        plugin.setPlayHead (&head);
+        plugin.setPlayConfigDetails (0, 2, 48000.0, blockSize);
+        plugin.prepareToPlay (48000.0, blockSize);
+        const auto total = 48000 * 6; // 24 beats, starting part way through a bar
+        std::vector<float> out;
+        juce::AudioBuffer<float> buffer (2, blockSize);
+        for (int start = 0; start < total; start += blockSize)
+        {
+            const auto length = std::min (blockSize, total - start);
+            buffer.setSize (2, length, false, false, true);
+            buffer.clear();
+            juce::MidiBuffer midi;
+            if (start == 0)
+                midi.addEvent (juce::MidiMessage::noteOn (1, 45, 0.9f), 0);
+            head.ppq = 10.3 + start / 48000.0 * 4.0;
+            plugin.processBlock (buffer, midi);
+            out.insert (out.end(), buffer.getReadPointer (0), buffer.getReadPointer (0) + length);
+        }
+        plugin.setPlayHead (nullptr);
+        return out;
+    };
+    double worst = -200.0;
+    for (int division = 0; division < 13; ++division)
+        for (int shape = 0; shape < 7; ++shape)
+        {
+            const auto sevenEight = (division + shape) % 2 == 1;
+            const auto small = play (64, division, shape, sevenEight), big = play (1500, division, shape, sevenEight);
+            // The worst 10 ms, so a short glitch can't hide in the average
+            double sound = 0.0, most = 0.0;
+            for (size_t at = 0; at + 480 <= small.size(); at += 480)
+            {
+                double sum = 0.0;
+                for (size_t i = at; i < at + 480; ++i)
+                {
+                    sum += juce::square ((double) small[i] - big[i]);
+                    sound += juce::square ((double) small[i]) / (double) small.size();
+                }
+                most = std::max (most, sum / 480.0);
+            }
+            const auto nullDb = 10.0 * std::log10 (most / sound + 1.0e-20);
+            worst = std::max (worst, nullDb);
+            INFO ("Division " << division << ", shape " << shape << (sevenEight ? ", 7/8" : ", 4/4") << ": " << nullDb << " dB");
+            CHECK (nullDb < -40.0);
+        }
+    std::printf ("[sequence] synced LFO, 64 against 1500 samples: the worst 10 ms differs by %.1f dB\n", worst);
+}
+
+TEST_CASE ("The HPF at Off leaves the deepest bass alone", "[sequence][sound]")
+{
+    // B0 (30.9 Hz) as a pure sub: turning the HPF from Off to its lowest real setting may take some
+    // away, Off itself may not
+    auto level = [] (float hpf) {
+        Rig rig;
+        for (auto [id, v] : std::vector<std::pair<const char*, float>> {
+                 { Params::ID::sawLevel, 0.0f }, { Params::ID::subLevel, 1.0f }, { Params::ID::vintage, 0.0f }, { Params::ID::voiceMode, 1.0f },
+                 { Params::ID::cutoff, 20000.0f }, { Params::ID::aSustain, 1.0f }, { Params::ID::hpfCutoff, hpf } })
+            rig.set (id, v);
+        rig.on (35); // (the sub is an octave below)
+        rig.run (3.0);
+        const auto sub = rig.tone (440.0 * std::exp2 ((23 - 69) / 12.0), 2.0), third = rig.tone (3.0 * 440.0 * std::exp2 ((23 - 69) / 12.0), 2.0);
+        return sub - third; // (a square's third harmonic is 9.54 dB under its fundamental)
+    };
+    const auto off = level (0.0f), lowest = level (0.01f);
+    std::printf ("[sequence] B0 sub against its third harmonic: %.2f dB at Off, %.2f dB at 21 Hz (a perfect square: 9.54)\n", off, lowest);
+    CHECK (std::abs (off - 9.54) < 0.3);
+    CHECK (lowest < off - 0.8);
+}

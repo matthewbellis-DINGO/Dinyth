@@ -38,7 +38,7 @@ const std::vector<FactoryPreset>& factoryPresets()
             { aAttack, 0.25f }, { aDecay, 2.0f }, { aSustain, 0.6f }, { aRelease, 0.6f },
             { lfoPitch, 0.09f }, { lfoRate, 2.2f }, { chorusMode, 2.0f },
             { driveOn, 1.0f }, { driveAmount, 0.15f },
-            { reverbOn, 1.0f }, { reverbSize, 0.92f }, { reverbMix, 0.38f } }, -5.8f },
+            { reverbOn, 1.0f }, { reverbSize, 0.92f }, { reverbMix, 0.38f } }, -5.5f },
 
         // The thin, whistly bridge pad: one saw, resonant filter, high-pass, chorus and big reverb
         { "Bridge Pad", "Tame", { { cutoff, 160.0f }, { resonance, 0.42f }, { filterEnv, 0.5f }, { hpfCutoff, 0.5f },
@@ -121,14 +121,14 @@ const std::vector<FactoryPreset>& factoryPresets()
         { "Slow Wobble", "Tame", { { subLevel, 0.8f }, { uniVoices, 1.0f }, { uniDetune, 0.2f }, { cutoff, 600.0f },
             { resonance, 0.3f }, { filterEnv, 0.05f }, { lfoShape, 1.0f }, { lfoSync, 1.0f }, { lfoDivision, 5.0f },
             { lfoFilter, 0.5f }, { aRelease, 0.5f }, { chorusMode, 1.0f }, { driveOn, 1.0f }, { driveAmount, 0.2f },
-            { reverbOn, 1.0f }, { reverbSize, 0.6f }, { reverbMix, 0.2f }, { vintage, 0.5f } }, -4.1f },
+            { reverbOn, 1.0f }, { reverbSize, 0.6f }, { reverbMix, 0.2f }, { vintage, 0.5f } }, -5.2f },
 
         // Overdriven brass, bright and blown out
         { "Sunburn Brass", "Tame", { { uniVoices, 1.0f }, { uniDetune, 0.22f }, { subLevel, 0.3f }, { cutoff, 350.0f },
             { resonance, 0.15f }, { filterEnv, 0.7f }, { fAttack, 0.09f }, { fDecay, 1.4f }, { fSustain, 0.45f },
             { fRelease, 0.4f }, { aAttack, 0.04f }, { aSustain, 0.85f }, { aRelease, 0.4f }, { filterDrive, 0.6f },
             { driveOn, 1.0f }, { driveAmount, 0.35f }, { driveTone, 0.45f }, { chorusMode, 1.0f }, { tapeOn, 1.0f },
-            { tapeAge, 0.5f }, { tapeWow, 0.2f }, { reverbOn, 1.0f }, { reverbSize, 0.7f }, { reverbMix, 0.28f } }, -2.8f },
+            { tapeAge, 0.5f }, { tapeWow, 0.2f }, { reverbOn, 1.0f }, { reverbSize, 0.7f }, { reverbMix, 0.28f } }, -3.9f },
 
         // Every note swoops up into place, soft and flutey
         { "Falling Lead", "Tame", { { voiceMode, 2.0f }, { glide, 0.48f }, { sawLevel, 0.0f }, { pulseLevel, 1.0f },
@@ -206,7 +206,7 @@ const std::vector<FactoryPreset>& factoryPresets()
         { "Night Drive Bass", "Blossoms", { { voiceMode, 1.0f }, { oscOctave, 1.0f }, { sawLevel, 0.9f },
             { pulseLevel, 0.6f }, { pulseWidth, 0.4f }, { subLevel, 0.25f }, { cutoff, 480.0f }, { resonance, 0.18f },
             { filterEnv, 0.38f }, { fDecay, 0.2f }, { fSustain, 0.2f }, { aDecay, 0.6f }, { aSustain, 0.6f },
-            { aRelease, 0.07f }, { filterDrive, 0.35f }, { chorusMode, 1.0f }, { driveOn, 1.0f }, { driveAmount, 0.15f } }, 4.5f },
+            { aRelease, 0.07f }, { filterDrive, 0.35f }, { chorusMode, 1.0f }, { driveOn, 1.0f }, { driveAmount, 0.15f } }, 3.0f },
 
         //======================================================================== Pads
         // Classic Juno strings: saw and a shimmering pulse, slow in and out, chorus II
@@ -289,7 +289,7 @@ const std::vector<FactoryPreset>& factoryPresets()
             { cutoff, 650.0f }, { resonance, 0.2f }, { filterEnv, 0.3f }, { fDecay, 0.35f }, { fSustain, 0.15f },
             { keyTrack, 0.7f }, { filterVel, 0.9f }, { ampVel, 0.7f }, { aDecay, 1.5f }, { aSustain, 0.15f },
             { aRelease, 0.2f }, { filterDrive, 0.5f }, { driveOn, 1.0f }, { driveAmount, 0.2f }, { lfoShape, 0.0f },
-            { lfoRate, 5.4f }, { lfoAmp, 0.28f }, { reverbOn, 1.0f }, { reverbSize, 0.3f }, { reverbMix, 0.12f } }, -5.1f },
+            { lfoRate, 5.4f }, { lfoAmp, 0.28f }, { reverbOn, 1.0f }, { reverbSize, 0.3f }, { reverbMix, 0.12f } }, -6.2f },
 
         // Tiny, tinkly and slightly broken
         { "Toy Piano", "Keys", { { sawLevel, 0.0f }, { pulseLevel, 1.0f }, { oscOctave, 4.0f }, { cutoff, 1800.0f },
@@ -366,13 +366,13 @@ const std::vector<FactoryPreset>& factoryPresets()
 
         { "Rubber Bass", "Bass", { { oscOctave, 1.0f }, { sawLevel, 0.0f }, { pulseLevel, 0.9f }, { pulseWidth, 0.25f }, { subLevel, 0.5f },
             { cutoff, 220.0f }, { resonance, 0.5f }, { filterEnv, 0.55f }, { fDecay, 0.18f }, { fSustain, 0.1f },
-            { aRelease, 0.1f }, { filterDrive, 0.5f }, { voiceMode, 1.0f } }, -2.6f },
+            { aRelease, 0.1f }, { filterDrive, 0.5f }, { voiceMode, 1.0f } }, -3.8f },
 
         // Squelchy 303-style acid: high resonance, a snappy filter envelope and slides
         { "Acid Line", "Bass", { { cutoff, 260.0f }, { resonance, 0.82f }, { filterEnv, 0.7f }, { fDecay, 0.22f }, { fSustain, 0.0f },
             { filterVel, 0.5f }, { aRelease, 0.08f }, { voiceMode, 2.0f }, { glide, 0.3f },
             { filterDrive, 0.6f }, { driveOn, 1.0f }, { driveAmount, 0.35f },
-            { delayOn, 1.0f }, { delayTime, 3.0f }, { delayMix, 0.15f } }, -2.0f },
+            { delayOn, 1.0f }, { delayTime, 3.0f }, { delayMix, 0.15f } }, -2.9f },
 
         // A short, round bass for 4/4 house, pumping to the beat
         { "Rolling House", "Bass", { { oscOctave, 1.0f }, { subLevel, 0.7f }, { cutoff, 420.0f }, { resonance, 0.2f },
@@ -384,13 +384,13 @@ const std::vector<FactoryPreset>& factoryPresets()
         { "Reese", "Bass", { { oscOctave, 1.0f }, { uniVoices, 1.0f }, { uniDetune, 0.4f }, { uniWidth, 0.3f },
             { cutoff, 900.0f }, { resonance, 0.15f }, { filterEnv, 0.0f }, { aRelease, 0.15f },
             { voiceMode, 2.0f }, { filterDrive, 0.5f }, { driveOn, 1.0f }, { driveAmount, 0.3f },
-            { phaserOn, 1.0f }, { phaserRate, 0.1f }, { phaserMix, 0.35f } }, -1.6f },
+            { phaserOn, 1.0f }, { phaserRate, 0.1f }, { phaserMix, 0.35f } }, -2.0f },
 
         // The filter wobbles in 1/8ths, locked to the song
         { "Wobble Bass", "Bass", { { oscOctave, 1.0f }, { subLevel, 0.6f }, { cutoff, 180.0f }, { resonance, 0.45f },
             { filterEnv, 0.0f }, { lfoShape, 1.0f }, { lfoSync, 1.0f }, { lfoDivision, 8.0f }, { lfoFilter, 0.6f },
             { lfoRetrig, 1.0f }, { aRelease, 0.1f }, { voiceMode, 2.0f },
-            { filterDrive, 0.6f }, { driveOn, 1.0f }, { driveAmount, 0.4f } }, -0.4f },
+            { filterDrive, 0.6f }, { driveOn, 1.0f }, { driveAmount, 0.4f } }, -1.9f },
 
         // Round, plucky and a bit wet: made for busy lines
         { "Funk Finger Bass", "Bass", { { voiceMode, 1.0f }, { oscOctave, 1.0f }, { sawLevel, 0.3f }, { pulseLevel, 1.0f },
@@ -409,7 +409,7 @@ const std::vector<FactoryPreset>& factoryPresets()
         { "Deep Dub", "Bass", { { voiceMode, 2.0f }, { glide, 0.25f }, { oscOctave, 1.0f }, { sawLevel, 0.0f },
             { pulseLevel, 0.3f }, { subLevel, 1.0f }, { cutoff, 130.0f }, { resonance, 0.15f }, { filterEnv, 0.15f },
             { fDecay, 0.15f }, { fSustain, 0.2f }, { keyTrack, 0.4f }, { aRelease, 0.15f }, { delayOn, 1.0f },
-            { delayTime, 3.0f }, { delayTone, 0.1f }, { delayMix, 0.16f }, { delayFeedback, 0.45f } }, -3.4f },
+            { delayTime, 3.0f }, { delayTone, 0.1f }, { delayMix, 0.16f }, { delayFeedback, 0.45f } }, -4.9f },
 
         //======================================================================== Plucks & Arps
         { "Juno Pluck", "Plucks & Arps", { { cutoff, 420.0f }, { resonance, 0.15f }, { filterEnv, 0.55f }, { fDecay, 0.25f }, { fSustain, 0.0f },
@@ -446,7 +446,7 @@ const std::vector<FactoryPreset>& factoryPresets()
         { "Sunset Kick", "Drums", { { voiceMode, 1.0f }, { sawLevel, 0.0f }, { subLevel, 1.0f }, { cutoff, 260.0f },
             { resonance, 0.0f }, { filterEnv, 0.6f }, { fDecay, 0.03f }, { fSustain, 0.0f }, { keyTrack, 0.0f },
             { aAttack, 0.001f }, { aDecay, 0.24f }, { aSustain, 0.0f }, { aRelease, 0.08f }, { pEnvAmount, 22.0f },
-            { pEnvDecay, 0.07f }, { vintage, 0.0f }, { filterDrive, 0.4f }, { driveOn, 1.0f }, { driveAmount, 0.3f } }, 6.9f },
+            { pEnvDecay, 0.07f }, { vintage, 0.0f }, { filterDrive, 0.4f }, { driveOn, 1.0f }, { driveAmount, 0.3f } }, 6.3f },
 
         // A dry, taped-up 70s snare. Best around G4
         { "Taped Snare", "Drums", { { voiceMode, 1.0f }, { sawLevel, 0.0f }, { subLevel, 0.55f }, { noiseLevel, 1.0f },
@@ -487,7 +487,7 @@ const std::vector<FactoryPreset>& factoryPresets()
         // Each note starts two octaves up and dives: pew pew
         { "Laser Zap", "FX", { { pEnvAmount, 23.4f }, { pEnvDecay, 0.09f }, { cutoff, 5000.0f }, { resonance, 0.3f },
             { aDecay, 0.35f }, { aSustain, 0.0f }, { aRelease, 0.2f },
-            { delayOn, 1.0f }, { delayTime, 2.0f }, { delayFeedback, 0.45f }, { delayMix, 0.3f } }, 2.8f },
+            { delayOn, 1.0f }, { delayTime, 2.0f }, { delayFeedback, 0.45f }, { delayMix, 0.3f } }, 2.5f },
 
         // A slow, wide pitch sweep up and down
         { "Siren", "FX", { { voiceMode, 1.0f }, { lfoShape, 0.0f }, { lfoRate, 0.4f }, { lfoPitch, 0.7f },
@@ -532,7 +532,7 @@ const std::vector<FactoryPreset>& factoryPresets()
             { arpGate, 0.35f }, { sawLevel, 0.0f }, { pulseLevel, 1.0f }, { pulseWidth, 0.4f }, { cutoff, 1400.0f },
             { resonance, 0.55f }, { filterEnv, 0.0f }, { lfoShape, 5.0f }, { lfoSync, 1.0f }, { lfoDivision, 12.0f },
             { lfoFilter, 0.35f }, { aDecay, 0.1f }, { aSustain, 0.3f }, { aRelease, 0.04f }, { delayOn, 1.0f },
-            { delayTime, 1.0f }, { delayMix, 0.3f }, { delayFeedback, 0.55f }, { reverbOn, 1.0f }, { reverbMix, 0.15f } }, 2.7f },
+            { delayTime, 1.0f }, { delayMix, 0.3f }, { delayFeedback, 0.55f }, { reverbOn, 1.0f }, { reverbMix, 0.15f } }, 2.3f },
     };
     return list;
 }

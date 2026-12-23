@@ -222,6 +222,39 @@ TEST_CASE ("The reported tail covers what really rings on", "[levels]")
     }
 }
 
+TEST_CASE ("The reported tail follows the song's tempo", "[levels][tempo]")
+{
+    // The echoes are note values, so at 160 BPM they die away much sooner than at 60. An export
+    // waits for the whole reported tail: too short cuts the sound off, too long is silence.
+    for (auto bpm : { 60.0, 120.0, 160.0 })
+        for (auto feedback : { 0.4f, 0.8f })
+        {
+            PluginProcessor plugin;
+            for (auto [id, v] : std::vector<std::pair<const char*, float>> {
+                     { Params::ID::delayOn, 1.0f }, { Params::ID::delayFeedback, feedback }, { Params::ID::delayTime, 5.0f }, { Params::ID::aRelease, 0.05f } })
+                render::setParam (plugin, id, v);
+            render::SongPlayHead song;
+            song.bpm = bpm;
+            song.playing = true;
+            render::play (plugin, {}, 0.1, {}, &song); // the host has told us the tempo
+            const auto tail = plugin.getTailLengthSeconds();
+            // As loud as it gets: a full chord, as hard as you can play it
+            std::vector<render::Note> chord;
+            for (int n = 0; n < 8; ++n)
+                chord.push_back ({ 0.0, 0.2, 48 + n * 3, 1.0f });
+            auto r = render::play (plugin, chord, 0.3 + tail + 1.0, {}, &song);
+            int last = 0;
+            for (int i = 0; i < r.audio.getNumSamples(); ++i)
+                if (std::abs (r.audio.getSample (0, i)) > 1.0e-4f)
+                    last = i;
+            const auto rings = last / render::sampleRate - 0.2;
+            std::printf ("[levels] tail at %.0f BPM, feedback %.1f: rings %.1f s, reports %.1f s\n", bpm, feedback, rings, tail);
+            INFO (bpm << " BPM, feedback " << feedback << ": rings " << rings << " s, reports " << tail << " s");
+            CHECK (rings <= tail);
+            CHECK (rings >= 0.5 * tail);
+        }
+}
+
 TEST_CASE ("Every preset still sounds like its reference", "[levels][presets][reference]")
 {
     // The numbers each preset made when it was last checked by ear. An intended change to the

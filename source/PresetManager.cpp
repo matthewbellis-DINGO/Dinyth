@@ -427,6 +427,17 @@ void PresetManager::previous() { step (-1); }
 
 void PresetManager::randomise()
 {
+    if (requestRandom)
+    {
+        requestRandom(); // measured in the background, then applyMeasured
+        return;
+    }
+    const auto [values, name] = makeRandom();
+    applyMeasured (values, initLevelDb(), name);
+}
+
+std::pair<PresetManager::Values, juce::String> PresetManager::makeRandom()
+{
     using namespace Params::ID;
     auto r = [this] (float lo, float hi) { return lo + (hi - lo) * random.nextFloat(); };
     auto chance = [this] (float p) { return random.nextFloat() < p; };
@@ -550,9 +561,5 @@ void PresetManager::randomise()
     }
 
     batch = nullptr;
-    const auto name = "Random " + juce::String (random.nextInt ({ 100, 1000 }));
-    if (requestRandom)
-        requestRandom (values, name); // measured in the background, then applyMeasured
-    else
-        applyMeasured (values, initLevelDb(), name);
+    return { std::move (values), "Random " + juce::String (random.nextInt ({ 100, 1000 })) };
 }

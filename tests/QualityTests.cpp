@@ -754,7 +754,7 @@ TEST_CASE ("The delay changing time twice in a row doesn't click", "[quality]")
 
 TEST_CASE ("Changing from one preset to the next while playing doesn't click", "[quality][presets]")
 {
-    std::vector<std::pair<double, juce::String>> scores;
+    std::vector<std::pair<double, juce::String>> scores, restruck;
     const auto n = (int) factoryPresets().size();
     for (int i = 0; i < n; ++i)
     {
@@ -771,7 +771,30 @@ TEST_CASE ("Changing from one preset to the next while playing doesn't click", "
             }
         });
         const auto when = std::ceil (48000.0 / 512.0) * 512.0 / 48000.0;
-        scores.push_back ({ clickScoreQuick (take, when), factoryPresets()[(size_t) i].name + " -> " + factoryPresets()[(size_t) ((i + 1) % n)].name });
+        const auto pair = factoryPresets()[(size_t) i].name + " -> " + factoryPresets()[(size_t) ((i + 1) % n)].name;
+        // Going between Poly and Mono or Legato strikes the held notes again while the old ones let
+        // go, so for a moment both are there and their steepest edges can land together. If that
+        // doubles the steepness, it's fine only if the old sound plus the new notes struck on
+        // their own explain it: a click would come on top.
+        PluginProcessor fresh;
+        fresh.presets.loadFactory (i);
+        const auto oldMode = juce::roundToInt (fresh.apvts.getRawParameterValue (Params::ID::voiceMode)->load());
+        fresh.presets.loadFactory ((i + 1) % n);
+        const auto newMode = juce::roundToInt (fresh.apvts.getRawParameterValue (Params::ID::voiceMode)->load());
+        if ((oldMode == 0) != (newMode == 0))
+        {
+            auto struck = renderAt (fresh, 48000.0, 512, 0.5, { { 0.1, 0.4, 48 }, { 0.1, 0.4, 55 }, { 0.1, 0.4, 60 } });
+            const auto both = steepest (take, when - 0.25, when - 0.02) + steepest (struck, 0.1, 0.37);
+            const auto explained = steepest (take, when - 0.02, when + 0.25) / std::max (both, 1.0e-9);
+            const auto score = clickScoreQuick (take, when);
+            restruck.push_back ({ score, pair });
+            INFO (pair << ": click score " << score << ", " << explained << " of old and new together");
+            CHECK ((score < 2.0 || explained < 1.1));
+            if (score >= 2.0)
+                std::printf ("[quality] preset change %s: click score %.2f, but only %.2f of the old and new notes together\n", pair.toRawUTF8(), score, explained);
+        }
+        else
+            scores.push_back ({ clickScoreQuick (take, when), pair });
         if (juce::SystemStats::getEnvironmentVariable ("DINYTH_CLICK_DEBUG", {}) == factoryPresets()[(size_t) i].name)
         {
             std::printf ("    before %.6f around %.6f after %.6f\n", steepest (take, when - 0.25, when - 0.02),
@@ -792,10 +815,13 @@ TEST_CASE ("Changing from one preset to the next while playing doesn't click", "
     }
     std::sort (scores.begin(), scores.end(), [] (auto& a, auto& b) { return a.first > b.first; });
     for (auto& s : scores)
-        if (s.first >= 2.0)
+        if (s.first >= 1.5)
             std::printf ("[quality] preset change %-44s click score %.2f\n", s.second.toRawUTF8(), s.first);
     std::printf ("[quality] preset to preset: worst click score %.2f (%s)\n", scores.front().first, scores.front().second.toRawUTF8());
-    CHECK (scores.front().first < 2.0);
+    CHECK (scores.front().first < 1.5);
+    std::sort (restruck.begin(), restruck.end(), [] (auto& a, auto& b) { return a.first > b.first; });
+    std::printf ("[quality] preset to preset, Poly to Mono or back (%d): worst click score %.2f (%s)\n", (int) restruck.size(),
+                 restruck.front().first, restruck.front().second.toRawUTF8());
 }
 
 TEST_CASE ("No stuck notes", "[quality]")

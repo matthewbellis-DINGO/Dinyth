@@ -32,7 +32,7 @@ MainView::MainView (PluginProcessor& p)
     next.onClick = [this] { processor.presets.next(); };
     presetName.onClick = [this] { showPresetMenu(); };
     save.onClick = [this] { savePreset(); };
-    randomise.onClick = [this] { processor.presets.randomise(); };
+    randomise.onClick = [this] { processor.presets.randomise(); refreshPresetBar(); };
 
     undo.onClick = [this] { processor.presets.undo(); refreshPresetBar(); };
     redo.onClick = [this] { processor.presets.redo(); refreshPresetBar(); };
@@ -121,6 +121,9 @@ void MainView::refreshPresetBar()
     const auto name = processor.presets.getCurrentName() + (processor.presets.isEdited() ? " *" : "");
     if (presetName.getButtonText() != name)
         presetName.setButtonText (name);
+    const juce::String randomText = processor.isMakingRandom() ? "Making..." : "Random";
+    if (randomise.getButtonText() != randomText)
+        randomise.setButtonText (randomText);
     undo.setEnabled (processor.presets.canUndo());
     redo.setEnabled (processor.presets.canRedo());
     for (auto* b : { &undo, &redo })

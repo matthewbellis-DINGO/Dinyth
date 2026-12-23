@@ -254,6 +254,47 @@ TEST_CASE ("A Random sound never replaces a preset you picked after pressing it"
     CHECK (plugin.presets.getCurrentName().startsWith ("Random"));
 }
 
+TEST_CASE ("Pressing Random over and over always brings new sounds", "[state][presets]")
+{
+    // Ten impatient presses a second for 6 seconds. Sounds must keep coming: a press may never
+    // throw away the one that's on its way.
+    PluginProcessor plugin;
+    juce::StringArray arrived;
+    const auto started = juce::Time::getMillisecondCounterHiRes();
+    double first = 0.0;
+    for (int press = 0; press < 60; ++press)
+    {
+        plugin.presets.randomise();
+        for (int tick = 0; tick < 2; ++tick) // (the screen's 20 Hz timer)
+        {
+            juce::Thread::sleep (50);
+            plugin.collectRandomForTests();
+        }
+        const auto name = plugin.presets.getCurrentName();
+        if (name.startsWith ("Random") && ! arrived.contains (name))
+        {
+            arrived.add (name);
+            if (arrived.size() == 1)
+                first = juce::Time::getMillisecondCounterHiRes() - started;
+        }
+    }
+    std::printf ("[state] Random pressed 60 times in 6 s: %d new sounds, the first after %.0f ms\n", arrived.size(), first);
+    CHECK (arrived.size() >= 2);
+
+    // Left alone for a while it has some ready, and the next press brings one at once
+    const auto giveUp = juce::Time::getMillisecondCounterHiRes() + 60000.0;
+    while (plugin.randomSoundsReadyForTests() < 2 && juce::Time::getMillisecondCounterHiRes() < giveUp)
+    {
+        juce::Thread::sleep (20);
+        plugin.collectRandomForTests();
+    }
+    const auto before = plugin.presets.getCurrentName();
+    plugin.presets.randomise();
+    CHECK (plugin.presets.getCurrentName() != before);
+    CHECK_FALSE (plugin.isMakingRandom());
+    CHECK (plugin.presets.getCurrentName().startsWith ("Random"));
+}
+
 TEST_CASE ("A broken level in a preset file or a project never silences Dinyth", "[state][presets]")
 {
     const auto scratch = juce::File::getSpecialLocation (juce::File::tempDirectory).getChildFile ("DinythBadLevels");

@@ -49,10 +49,8 @@ struct PluginProcessor::Measurer : juce::Thread, juce::Timer
     {
         PresetManager::Values values;
         juce::String name;
-        int soundVersion = 0; // which sound was loaded when Random was pressed
-        int serial = 0;
         int tries = 0;
-        float tooQuietBy = 0.0f;
+        float level = 0.0f, tooQuietBy = 0.0f;
     };
 
     explicit Measurer (PluginProcessor& o) : juce::Thread ("Dinyth level meter"), owner (o)
@@ -74,59 +72,42 @@ struct PluginProcessor::Measurer : juce::Thread, juce::Timer
     {
         {
             const juce::ScopedLock sl (lock);
-            job.serial = ++serials;
-            latest = job.serial;
-            queue.push_back (std::move (job));
+            waiting = std::make_unique<Job> (std::move (job));
         }
         notify();
     }
 
-    bool isIdle() const
+    // Being measured, or measured but not picked up yet
+    bool isBusy() const
     {
         const juce::ScopedLock sl (lock);
-        return queue.empty() && ! busy;
+        return waiting != nullptr || busy || done != nullptr;
     }
 
-    std::vector<std::pair<Job, float>> takeFinished()
+    std::unique_ptr<Job> takeFinished()
     {
         const juce::ScopedLock sl (lock);
-        auto finished = std::move (done);
-        done.clear();
-        return finished;
-    }
-
-    bool isLatest (const Job& job) const
-    {
-        const juce::ScopedLock sl (lock);
-        return job.serial == latest;
+        return std::move (done);
     }
 
     void run() override
     {
         while (! threadShouldExit())
         {
-            Job job;
+            std::unique_ptr<Job> job;
             {
                 const juce::ScopedLock sl (lock);
-                if (queue.empty())
-                    job.serial = 0;
-                else
-                {
-                    job = std::move (queue.front());
-                    queue.erase (queue.begin());
-                    busy = true;
-                }
+                job = std::move (waiting);
+                busy = job != nullptr;
             }
-            if (job.serial == 0)
+            if (job == nullptr)
             {
                 wait (-1);
                 continue;
             }
-            const auto wanted = isLatest (job); // a newer press makes this one pointless
-            const auto level = wanted ? measureWith (*meter, job.values, job.tooQuietBy, [this] { return threadShouldExit(); }) : 0.0f;
+            job->level = measureWith (*meter, job->values, job->tooQuietBy, [this] { return threadShouldExit(); });
             const juce::ScopedLock sl (lock);
-            if (wanted)
-                done.push_back ({ std::move (job), level });
+            done = std::move (job);
             busy = false;
         }
     }
@@ -136,26 +117,24 @@ struct PluginProcessor::Measurer : juce::Thread, juce::Timer
     PluginProcessor& owner;
     std::unique_ptr<PluginProcessor> meter;
     juce::CriticalSection lock;
-    std::vector<Job> queue;
-    std::vector<std::pair<Job, float>> done;
-    int serials = 0, latest = 0;
+    std::unique_ptr<Job> waiting, done; // one at a time
     bool busy = false;
+    std::vector<Job> ready; // measured sounds, waiting for the next press (screen's thread only)
+    static constexpr size_t readyWanted = 3;
 };
 
 //==============================================================================
 PluginProcessor::PluginProcessor() : PluginProcessor (MeterTag {})
 {
     // Random sounds get measured (in the background) so they come out as loud as the factory
-    // sounds
-    presets.requestRandom = [this] (const PresetManager::Values& values, const juce::String& name) {
-        Measurer::Job job;
-        job.values = values;
-        job.name = name;
-        job.soundVersion = presets.getCurrentVersion();
-        job.tries = std::exchange (randomTry, 0);
+    // sounds. A few are kept ready, so after the first press they arrive at once.
+    presets.requestRandom = [this] {
         if (measurer == nullptr) // (made on the first press: most Dinyths never need one)
             measurer = std::make_unique<Measurer> (*this);
-        measurer->request (std::move (job));
+        // A press while one is already on its way waits for that one: it never starts again
+        randomWanted = true;
+        randomWantedOver = presets.getCurrentVersion();
+        applyMeasurements();
     };
 }
 
@@ -174,33 +153,50 @@ void PluginProcessor::applyMeasurements()
 {
     if (measurer == nullptr)
         return;
-    for (auto& [job, level] : measurer->takeFinished())
+    auto& ready = measurer->ready;
+    int tries = 0;
+    if (auto job = measurer->takeFinished())
     {
-        // A newer press of Random wins, and so does a preset (or project) loaded since
-        if (measurer->isLatest (job) && job.soundVersion == presets.getCurrentVersion())
-        {
-            // Too quiet (or too loud) to sit next to the others: roll again (a few times at most)
-            if (job.tooQuietBy > 4.0f && job.tries < 4)
-            {
-                randomTry = job.tries + 1;
-                presets.randomise();
-            }
-            else
-                presets.applyMeasured (job.values, level, job.name);
-        }
+        // Too quiet (or too loud) to sit next to the others: roll again (a few times at most)
+        if (job->tooQuietBy > 4.0f && job->tries < 4)
+            tries = job->tries + 1;
+        else
+            ready.push_back (std::move (*job));
+    }
+
+    // A preset (or project) loaded since the press wins
+    if (randomWanted && randomWantedOver != presets.getCurrentVersion())
+        randomWanted = false;
+    if (randomWanted && ! ready.empty())
+    {
+        const auto job = std::move (ready.front());
+        ready.erase (ready.begin());
+        randomWanted = false;
+        presets.applyMeasured (job.values, job.level, job.name);
+    }
+
+    if (ready.size() < Measurer::readyWanted && ! measurer->isBusy())
+    {
+        Measurer::Job job;
+        std::tie (job.values, job.name) = presets.makeRandom();
+        job.tries = tries;
+        measurer->request (std::move (job));
     }
 }
+
+int PluginProcessor::randomSoundsReadyForTests() const { return measurer == nullptr ? 0 : (int) measurer->ready.size(); }
 
 void PluginProcessor::finishMeasuringForTests()
 {
     if (measurer == nullptr)
         return;
+    // (also when nothing is wanted any more: what was being measured must have its chance to barge in)
     const auto giveUp = juce::Time::getMillisecondCounterHiRes() + 30000.0;
+    const auto hadReady = measurer->ready.size();
     while (juce::Time::getMillisecondCounterHiRes() < giveUp)
     {
-        const auto finished = measurer->isIdle();
-        applyMeasurements(); // (may start another one)
-        if (finished && measurer->isIdle())
+        applyMeasurements();
+        if (! randomWanted && (measurer->ready.size() > hadReady || measurer->ready.size() >= Measurer::readyWanted || hadReady > 0))
             break;
         juce::Thread::sleep (2);
     }
@@ -347,19 +343,23 @@ double PluginProcessor::getTailLengthSeconds() const
     // reverb dying down to -80 dB (worked out from the settings, capped at two minutes)
     auto value = [this] (const char* id) { return (double) apvts.getRawParameterValue (id)->load(); };
     const auto space = value (Params::ID::macroSpace);
+    const auto louder = std::max (1.0, juce::Decibels::decibelsToGain (value (Params::ID::masterVolume))); // Volume turned up
     auto tail = value (Params::ID::aRelease) + 0.5;
     if (value (Params::ID::delayOn) > 0.5 || space > 0.001)
     {
         const auto feedback = juce::jlimit (0.01, 0.99, value (Params::ID::delayFeedback));
-        const auto bpm = 60.0; // a slow song: the longest the echoes can be
-        const auto seconds = Params::delayTimeBeats ((int) value (Params::ID::delayTime)) * 60.0 / bpm;
-        tail += seconds * (1.0 + std::log (1.0e-4) / std::log (feedback));
+        // (at the song's tempo; until the host has told us one, a slow song's. The delay itself stops at 8 s)
+        const auto seconds = std::min (8.0, Params::delayTimeBeats ((int) value (Params::ID::delayTime)) * 60.0 / songBpm.load());
+        // The first echo is as loud as Mix lets it be, and each one after is quieter by the feedback
+        const auto mix = juce::jlimit (0.001, 1.0, (value (Params::ID::delayOn) > 0.5 ? value (Params::ID::delayMix) : 0.0) + 0.3 * space) * louder;
+        tail += seconds * (1.0 + std::max (0.0, std::log (1.0e-4 / mix) / std::log (feedback)));
     }
     if (value (Params::ID::reverbOn) > 0.5 || space > 0.001)
     {
         // The plate's loop is about 0.73 s and loses (0.3 + 0.65 size)^2 each time round
         const auto decay = 0.3 + 0.65 * value (Params::ID::reverbSize);
-        tail += 0.73 * std::log (1.0e-4) / std::log (decay * decay) + 0.3;
+        const auto mix = juce::jlimit (0.001, 1.0, (value (Params::ID::reverbOn) > 0.5 ? value (Params::ID::reverbMix) : 0.0) + 0.45 * space) * louder;
+        tail += 0.73 * std::max (0.0, std::log (1.0e-4 / mix) / std::log (decay * decay)) + 0.3;
     }
     return std::min (tail, 120.0);
 }
@@ -615,11 +615,15 @@ void PluginProcessor::processPart (juce::AudioBuffer<float>& buffer, const juce:
 
     // Where the song is, for everything that follows the tempo
     TempoInfo tempo;
+    bool hostGaveTempo = false;
     if (auto* head = getPlayHead())
         if (auto position = head->getPosition())
         {
             if (auto bpm = position->getBpm())
+            {
+                hostGaveTempo = true;
                 tempo.bpm = *bpm > 0.0 && dsp::isFiniteBits ((float) *bpm) ? juce::jlimit (1.0, 2000.0, *bpm) : 120.0;
+            }
             // Playing but no song position: there's nothing to lock to, so use our own clock
             // (or a position that isn't a number, or is further than any song goes)
             const auto sane = [] (double beat) { return dsp::isFiniteBits ((float) beat) && std::abs (beat) < 1.0e9; };
@@ -655,6 +659,8 @@ void PluginProcessor::processPart (juce::AudioBuffer<float>& buffer, const juce:
                 }
             }
         }
+    if (hostGaveTempo)
+        songBpm.store (tempo.bpm);
     // Dinyth's own clock, for when the song isn't playing. The arp, pump and synced LFO all
     // follow it, so they stay in time with each other. It carries on from where the song
     // stopped, and restarts on a key that starts a new phrase: one that starts the arp, or the
